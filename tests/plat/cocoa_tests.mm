@@ -244,6 +244,169 @@ void casePartialPresentsKeepEveryFrame() {
     }
 }
 
+void caseCoalescedStaleAndOverwriting() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::unique_ptr<Window> win =
+            app->createWindow({.title = "plat coalesce", .size = {160, 120}});
+        auto &cw = static_cast<cocoa::CocoaWindow &>(*win);
+        pumpRunLoop(0.2);
+
+        Canvas c = win->beginPaintOverwriting({});
+        CHECK(c.pixels && c.width > 0 && c.height > 0);
+        if (!c.pixels)
+            return;
+        const int             w = c.width, h = c.height;
+        std::vector<uint32_t> model(size_t(w) * h, 0xff203040u);
+        for (int y = 0; y < h; ++y)
+            std::memcpy(c.pixels + size_t(y) * c.stride, &model[size_t(y) * w], size_t(w) * 4);
+        win->endPaint({});
+        CHECK(presentedEquals(cw, model, w, h));
+
+        // Repeatedly damage overlapping/same rects > 32 times and pass willOverwrite hints.
+        const plat::Rect r1{8, 8, w / 3, h / 3};
+        const plat::Rect r2{w / 4, h / 4, w / 3, h / 3};
+        for (int f = 0; f < 45; ++f) {
+            const plat::Rect r = (f & 1) ? r1 : r2;
+            c                  = cw.beginPaintOverwriting({r});
+            CHECK(c.pixels != nullptr);
+            if (!c.pixels)
+                return;
+            // Everything outside r must still match the latest presented model.
+            bool outsideOk = true;
+            for (int y = 0; y < h && outsideOk; ++y)
+                for (int x = 0; x < w; ++x)
+                    if ((x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h) &&
+                        c.pixels[size_t(y) * c.stride + x] != model[size_t(y) * w + x]) {
+                        outsideOk = false;
+                        break;
+                    }
+            CHECK(outsideOk);
+            const uint32_t col = 0xff000000u | uint32_t((f + 1) * 2654435761u);
+            for (int y = r.y; y < r.y + r.h; ++y)
+                for (int x = r.x; x < r.x + r.w; ++x) {
+                    c.pixels[size_t(y) * c.stride + x] = col;
+                    model[size_t(y) * w + x]           = col;
+                }
+            win->endPaint({{-20, -20, 10, 10}, r});
+            CHECK(presentedEquals(cw, model, w, h));
+        }
+
+        // Full-canvas overwrite hint skips staleAll recovery safely.
+        const plat::Rect all{0, 0, w, h};
+        c = cw.beginPaintOverwriting({all});
+        CHECK(c.pixels != nullptr);
+        if (c.pixels) {
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    c.pixels[size_t(y) * c.stride + x] = 0xffabcdefu;
+                    model[size_t(y) * w + x]           = 0xffabcdefu;
+                }
+            win->endPaint({all});
+            CHECK(presentedEquals(cw, model, w, h));
+        }
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+void caseMouseMovedCoalescing() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        auto                   &ca = static_cast<cocoa::CocoaApp &>(*app);
+        std::unique_ptr<Window> w1 = app->createWindow({.title = "coalesce 1", .size = {120, 80}});
+        std::unique_ptr<Window> w2 = app->createWindow({.title = "coalesce 2", .size = {120, 80}});
+        auto                   &cw1 = static_cast<cocoa::CocoaWindow &>(*w1);
+        auto                   &cw2 = static_cast<cocoa::CocoaWindow &>(*w2);
+        pumpRunLoop(0.1);
+        app->pump(0);
+
+        struct Seen {
+            bool                 isMove;
+            NSInteger            winNum;
+            NSEventModifierFlags mods;
+            NSPoint              loc;
+        };
+        std::vector<Seen> seen;
+        constexpr short   kFenceSubtype = 99;
+        ca.testDispatchObserver = [&](NSEvent *ev) {
+            if (ev.type == NSEventTypeMouseMoved) {
+                seen.push_back({true, ev.windowNumber, ev.modifierFlags, ev.locationInWindow});
+            } else if (ev.type == NSEventTypeApplicationDefined && ev.subtype == kFenceSubtype) {
+                seen.push_back({false, ev.windowNumber, ev.modifierFlags, ev.locationInWindow});
+            }
+        };
+
+        const auto postMove = [&](NSWindow *win, NSEventModifierFlags mods, NSPoint pt) {
+            NSEvent *ev = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                             location:pt
+                                        modifierFlags:mods
+                                            timestamp:NSProcessInfo.processInfo.systemUptime
+                                         windowNumber:win.windowNumber
+                                              context:nil
+                                          eventNumber:0
+                                           clickCount:0
+                                             pressure:0];
+            [NSApp postEvent:ev atStart:NO];
+        };
+        postMove(cw1.window, 0, NSMakePoint(10, 10));
+        postMove(cw1.window, 0, NSMakePoint(20, 20));
+        postMove(cw1.window, 0, NSMakePoint(30, 30));
+        postMove(cw1.window, NSEventModifierFlagShift, NSMakePoint(40, 40));
+        postMove(cw1.window, NSEventModifierFlagShift, NSMakePoint(50, 50));
+        postMove(cw2.window, NSEventModifierFlagShift, NSMakePoint(60, 60));
+        NSEvent *fence = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                            location:NSZeroPoint
+                                       modifierFlags:0
+                                           timestamp:0
+                                        windowNumber:0
+                                             context:nil
+                                             subtype:kFenceSubtype
+                                               data1:0
+                                               data2:0];
+        [NSApp postEvent:fence atStart:NO];
+        postMove(cw1.window, 0, NSMakePoint(70, 70));
+        postMove(cw1.window, 0, NSMakePoint(80, 80));
+
+        app->pump(0);
+        ca.testDispatchObserver = nullptr;
+
+        CHECK(seen.size() == 5);
+        if (seen.size() == 5) {
+            CHECK(seen[0].isMove && seen[0].winNum == cw1.window.windowNumber);
+            CHECK((seen[0].mods & NSEventModifierFlagDeviceIndependentFlagsMask) == 0);
+            CHECK(seen[0].loc.x == 30 && seen[0].loc.y == 30);
+
+            CHECK(seen[1].isMove && seen[1].winNum == cw1.window.windowNumber);
+            CHECK((seen[1].mods & NSEventModifierFlagShift) != 0);
+            CHECK(seen[1].loc.x == 50 && seen[1].loc.y == 50);
+
+            CHECK(seen[2].isMove && seen[2].winNum == cw2.window.windowNumber);
+            CHECK((seen[2].mods & NSEventModifierFlagShift) != 0);
+            CHECK(seen[2].loc.x == 60 && seen[2].loc.y == 60);
+
+            CHECK(!seen[3].isMove);
+
+            CHECK(seen[4].isMove && seen[4].winNum == cw1.window.windowNumber);
+            CHECK((seen[4].mods & NSEventModifierFlagDeviceIndependentFlagsMask) == 0);
+            CHECK(seen[4].loc.x == 80 && seen[4].loc.y == 80);
+        }
+        w2.reset();
+        w1.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
 const DataItem *itemOf(const Event &e, std::string_view mime) {
     for (const auto &i : e.items)
         if (i.mime == mime)
@@ -1120,6 +1283,14 @@ int main(int argc, char **argv) {
     if (!imeOnly) {
         runCase("a TIFF-only picture is offered and read as PNG", caseTiffOnlyPictureReadsAsPng);
         runCase("partial presents keep every frame", casePartialPresentsKeepEveryFrame);
+        runCase(
+            "coalesced stale rects and overwrite hints keep every frame",
+            caseCoalescedStaleAndOverwriting
+        );
+        runCase(
+            "pump coalesces consecutive MouseMoved events in order",
+            caseMouseMovedCoalescing
+        );
         runCase("drop target: types while hovering, data once on drop", caseDropTargetEvents);
         runCase(
             "full screen parks the title-bar toolbar and always puts it back",

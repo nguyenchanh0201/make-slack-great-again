@@ -1703,6 +1703,49 @@ void copyRect(IOSurfaceRef dst, IOSurfaceRef src, plat::Rect r) {
         std::memcpy(rowAt(dst, y) + r.x, rowAt(src, y) + r.x, size_t(r.w) * 4);
 }
 
+bool containsRect(plat::Rect outer, plat::Rect inner) {
+    return inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.w <= outer.x + outer.w &&
+           inner.y + inner.h <= outer.y + outer.h;
+}
+
+bool touchesOrOverlaps(plat::Rect a, plat::Rect b) {
+    return a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h;
+}
+
+plat::Rect uniteRect(plat::Rect a, plat::Rect b) {
+    const int x0 = std::min(a.x, b.x), y0 = std::min(a.y, b.y);
+    const int x1 = std::max(a.x + a.w, b.x + b.w), y1 = std::max(a.y + a.h, b.y + b.h);
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+void addStaleRect(std::vector<plat::Rect> &stale, plat::Rect r) {
+    if (r.w <= 0 || r.h <= 0)
+        return;
+    for (;;) {
+        bool merged = false;
+        for (size_t i = 0; i < stale.size(); ++i) {
+            const plat::Rect s = stale[i];
+            if (containsRect(s, r))
+                return;
+            if (!touchesOrOverlaps(s, r))
+                continue;
+            const plat::Rect u  = uniteRect(s, r);
+            const int64_t    ua = int64_t(u.w) * u.h;
+            const int64_t    sa = int64_t(s.w) * s.h + int64_t(r.w) * r.h;
+            if (containsRect(r, s) || ua <= sa * 5 / 4) {
+                r        = u;
+                stale[i] = stale.back();
+                stale.pop_back();
+                merged = true;
+                break;
+            }
+        }
+        if (!merged)
+            break;
+    }
+    stale.push_back(r);
+}
+
 } // namespace
 
 // Painting goes straight into an IOSurface that the layer then shows, so a
@@ -1710,6 +1753,10 @@ void copyRect(IOSurfaceRef dst, IOSurfaceRef src, plat::Rect r) {
 // presented, not the whole window. The surface on screen is never written:
 // each frame paints into another one the window server no longer reads.
 Canvas CocoaWindow::beginPaint() {
+    return beginPaintOverwriting({});
+}
+
+Canvas CocoaWindow::beginPaintOverwriting(const std::vector<Rect> &willOverwrite) {
     const double s = scale();
     const Size   l = size();
     const int    w = std::max(1, int(std::lround(l.w * s))),
@@ -1757,27 +1804,36 @@ Canvas CocoaWindow::beginPaint() {
             return {};
 
         // Bring it up to date with the newest frame, so the canvas always
-        // holds what is on screen and a partial repaint is correct.
+        // holds what is on screen and a partial repaint is correct. Stale
+        // regions contained in `willOverwrite` will be overwritten immediately.
+        auto coveredByOverwrite = [&](Rect r) {
+            for (const Rect &ov : willOverwrite)
+                if (containsRect(ov, r))
+                    return true;
+            return false;
+        };
         CocoaSurface       &p   = _surfaces[pick];
         const CocoaSurface *src = _front >= 0 ? &_surfaces[_front] : nullptr;
         IOSurfaceLock(p.surface, 0, nullptr);
         if (src)
             IOSurfaceLock(src->surface, kIOSurfaceLockReadOnly, nullptr);
         if (p.staleAll) {
-            // Keep what fits of the old frame: undamaged pixels must survive.
-            const int cw = src ? std::min(w, src->width) : 0;
-            const int ch = src ? std::min(h, src->height) : 0;
-            for (int y = 0; y < h; ++y) {
-                uint32_t *row  = rowAt(p.surface, y);
-                const int keep = y < ch ? cw : 0;
-                if (keep)
-                    std::memcpy(row, rowAt(src->surface, y), size_t(keep) * 4);
-                std::fill(row + keep, row + w, kOpaqueBlack);
+            if (!coveredByOverwrite({0, 0, w, h})) {
+                // Keep what fits of the old frame: undamaged pixels must survive.
+                const int cw = src ? std::min(w, src->width) : 0;
+                const int ch = src ? std::min(h, src->height) : 0;
+                for (int y = 0; y < h; ++y) {
+                    uint32_t *row  = rowAt(p.surface, y);
+                    const int keep = y < ch ? cw : 0;
+                    if (keep)
+                        std::memcpy(row, rowAt(src->surface, y), size_t(keep) * 4);
+                    std::fill(row + keep, row + w, kOpaqueBlack);
+                }
             }
         } else if (src) {
             for (Rect r : p.stale) {
                 r = clipTo(r, w, h);
-                if (r.w > 0 && r.h > 0)
+                if (r.w > 0 && r.h > 0 && !coveredByOverwrite(r))
                     copyRect(p.surface, src->surface, r);
             }
         }
@@ -1804,17 +1860,26 @@ void CocoaWindow::endPaint(const std::vector<Rect> &damage) {
     _painting      = -1;
     IOSurfaceUnlock(_surfaces[done].surface, 0, nullptr);
 
-    // Other surfaces now lack whatever this frame painted.
+    // Other surfaces now lack whatever this frame painted. Coalesce stale
+    // rects before falling back to staleAll so small repeated repaints do not
+    // force full-frame copies after 32 frames.
     const bool whole = damage.empty();
     for (int i = 0; i < kMaxSurfaces; ++i) {
         CocoaSurface &o = _surfaces[i];
         if (i == done || !o.surface)
             continue;
-        if (whole || o.stale.size() + damage.size() > 32) {
+        if (whole) {
             o.staleAll = true;
             o.stale.clear();
         } else if (!o.staleAll) {
-            o.stale.insert(o.stale.end(), damage.begin(), damage.end());
+            for (const Rect &d : damage) {
+                addStaleRect(o.stale, clipTo(d, o.width, o.height));
+                if (o.stale.size() > 32) {
+                    o.staleAll = true;
+                    o.stale.clear();
+                    break;
+                }
+            }
         }
     }
     _front = done;

@@ -3324,6 +3324,13 @@ TEST("selection: a click copies inline code or a whole code block; a drag still 
     click(para->mapToWindow(in));
     CHECK_STR(clipboard(), "npm i");
     CHECK_FALSE(e.list->hasSelection());
+    // Clicking the right half of the last character still copies the whole inline code span.
+    const ui::PointF rightEdge = {o.x + boxes[0].x + boxes[0].w - 1, in.y};
+    CHECK(para->cursorAt(rightEdge) == uint8_t(plat::Cursor::Hand));
+    app().platform().setClipboardText("before");
+    click(para->mapToWindow(rightEdge));
+    CHECK_STR(clipboard(), "npm i");
+    CHECK_FALSE(e.list->hasSelection());
     // A code block: anywhere on its box, its padding too.
     const ui::RectF br = block->windowRect();
     CHECK(block->cursorAt({2, 2}) == uint8_t(plat::Cursor::Hand));
@@ -4107,9 +4114,19 @@ TEST("threads: inline, the reply bar opens the replies under the message, and cl
     pump(8);
     ui::View *row = e.row(root);
     REQUIRE(row != nullptr);
-    CHECK(findLeaf(row, "Reply to thread") != nullptr);
+    ui::View *footText = findLeaf(row, "Reply to thread");
+    REQUIRE(footText != nullptr && footText->parent() != nullptr);
     CHECK(findLeaf(row, "Close thread") != nullptr);
     CHECK(e.threads.empty()); // no panel
+    // Hovering FooterLink underlines via paint-time linkId without reshaping.
+    const size_t    builds0 = text::layoutBuilds();
+    const ui::RectF fr      = footText->parent()->windowRect();
+    auto           *h       = app().platform().testHooks();
+    h->injectPointerMove(e.win->native(), {fr.x + 8, fr.y + fr.h / 2});
+    pump(2);
+    h->injectPointerMove(e.win->native(), {fr.x + 8, fr.y - 20});
+    pump(2);
+    CHECK(text::layoutBuilds() == builds0);
     dump(e, "inline");
     e.list->replyBarClicked(root);
     pump(4);
@@ -4538,4 +4555,252 @@ TEST(
     e.ctx.window = nullptr; // the orphan path
     link->activate();       // openTranscript -> TranscriptDialog::open -> setText -> setBody
     e.ctx.window = e.win.get();
+}
+
+TEST("rich: hover and paint scaling benchmark on long messages") {
+    Env                         e(false);
+    std::string                 inlineBody;
+    for (int i = 0; i < 150; ++i)
+        inlineBody += "token `code_" + std::to_string(i) + "` <https://example.com/" +
+                      std::to_string(i) + "|link" + std::to_string(i) + "> ";
+    std::string codeBody = "```\n";
+    for (int i = 0; i < 900; ++i)
+        codeBody += "const int value_" + std::to_string(i) + " = computeSomething(arg1, arg2);\n";
+    codeBody += "```";
+    std::string                 longPara;
+    for (int i = 0; i < 60; ++i) {
+        longPara += "Line " + std::to_string(i) + " with some text `code` and <https://x.test/" +
+                    std::to_string(i) + "|ref>\n";
+        if (i % 15 == 14)
+            longPara += "\n";
+    }
+    const int64_t               t0 = base::nowSecs() - 3600;
+    std::vector<model::Message> ms;
+    ms.push_back(msg(0, t0, inlineBody.c_str()));
+    ms.push_back(msg(1, t0 + 10, codeBody.c_str()));
+    ms.push_back(msg(0, t0 + 20, longPara.c_str()));
+    const ConvRef c = addConv(e.store, std::move(ms));
+    e.list->showConversation(c);
+    pump(8);
+
+    auto *h = app().platform().testHooks();
+    auto damageArea = [&] {
+        long a = 0;
+        for (const plat::Rect &r : e.win->stats().lastDamage)
+            a += long(r.w) * r.h;
+        return a;
+    };
+
+    auto usNow = [] {
+        return std::chrono::duration<double, std::micro>(
+                   std::chrono::steady_clock::now().time_since_epoch()
+        )
+            .count();
+    };
+
+    // 1. Hover over the 50 KB code block (msg 1).
+    e.list->scrollToMessage((t0 + 10) * 1000000, false, false);
+    pump(6);
+    ui::View *codeRow = e.row((t0 + 10) * 1000000);
+    REQUIRE(codeRow != nullptr);
+    const ui::RectF cr = codeRow->windowRect();
+    const double    c0 = usNow();
+    for (int i = 0; i < 200; ++i) {
+        h->injectPointerMove(
+            e.win->native(), {cr.x + 80 + float(i % 120), cr.y + 40 + float(i % 200)}
+        );
+        app().pump(0);
+    }
+    const double codeHoverMs = (usNow() - c0) / 1000.0;
+
+    // 2. Hover across the paragraph with 150 inline code spans + links (msg 0).
+    e.list->scrollToMessage(t0 * 1000000, false, false);
+    pump(6);
+    ui::View *inlineRow = e.row(t0 * 1000000);
+    REQUIRE(inlineRow != nullptr);
+    const ui::RectF ir = inlineRow->windowRect();
+    const double    i0 = usNow();
+    for (int i = 0; i < 200; ++i) {
+        h->injectPointerMove(
+            e.win->native(), {ir.x + 70 + float((i * 19) % 500), ir.y + 30 + float((i * 7) % 300)}
+        );
+        app().pump(0);
+    }
+    const double inlineHoverMs = (usNow() - i0) / 1000.0;
+
+    // 3. Single link hover damage + viewsPainted on an in-view chunk of msg 2.
+    e.list->scrollToMessage((t0 + 20) * 1000000, false, false);
+    pump(6);
+    auto *longRow = static_cast<MessageRow *>(e.row((t0 + 20) * 1000000));
+    REQUIRE(longRow != nullptr && !longRow->selectionLabels().empty());
+    RichLabel *visRich = nullptr;
+    ui::PointF wp{}, plainWp{};
+    for (SelectableText *s : longRow->selectionLabels()) {
+        auto *rl = static_cast<RichLabel *>(&s->textView());
+        if (!rl->textLayout())
+            continue;
+        const size_t off = rl->text().find("ref");
+        if (off == std::string::npos)
+            continue;
+        const ui::RectF  caret = rl->textLayout()->caretRect(uint32_t(off + 1));
+        const ui::PointF orig  = rl->textOrigin();
+        const ui::PointF cand  = rl->mapToWindow({orig.x + caret.x + 2, orig.y + caret.y + caret.h / 2});
+        const ui::RectF  vr    = rl->windowRect();
+        if (vr.h > 20 && vr.contains(cand) && cand.y > 40 && cand.y < 520) {
+            visRich = rl;
+            wp      = cand;
+            plainWp = rl->mapToWindow({orig.x + 1, orig.y + caret.y + caret.h / 2});
+            break;
+        }
+    }
+    REQUIRE(visRich != nullptr);
+    h->injectPointerMove(e.win->native(), {plainWp.x, plainWp.y});
+    pump(4);
+    const int fBefore = e.win->stats().frames;
+    h->injectPointerMove(e.win->native(), {wp.x, wp.y});
+    pump(2);
+    CHECK(e.win->stats().frames > fBefore);
+    const long   linkDamage   = damageArea();
+    const int    linkViews    = e.win->stats().viewsPainted;
+    const size_t nSplitLabels = longRow->selectionLabels().size();
+
+    // 4. Full repaint timing of the long message view.
+    const double p0 = usNow();
+    for (int i = 0; i < 20; ++i) {
+        e.win->damageAll();
+        pump(1);
+    }
+    const double paint20Ms = (usNow() - p0) / 1000.0;
+
+    std::printf(
+        "  PERF long-msg: inline200=%.2fms code200=%.2fms linkDmg=%ld linkViews=%d splitLabels=%zu "
+        "paint20=%.2fms\n",
+        inlineHoverMs,
+        codeHoverMs,
+        linkDamage,
+        linkViews,
+        nSplitLabels,
+        paint20Ms
+    );
+    CHECK(nSplitLabels > 1);
+    CHECK(linkDamage > 0 && linkDamage < 25000);
+#ifdef NDEBUG
+    CHECK(inlineHoverMs < 500.0);
+#else
+    CHECK(inlineHoverMs < 2000.0);
+#endif
+}
+
+TEST("rich: long paragraphs split cleanly while keeping selection text exact and UI_VERIFY clean") {
+    Env e(false);
+    e.win->setVerify(true);
+    std::string raw = "*Bold start ";
+    std::string expected = "Bold start ";
+    for (int i = 0; i < 48; ++i) {
+        if (i == 15) {
+            raw += "\nline 15 <https://x.test/nl|\nleading-newline-link>";
+            expected += "\nline 15 \nleading-newline-link";
+        } else if (i > 0) {
+            raw += "\nline " + std::to_string(i) + " `cmd" + std::to_string(i) + "` <https://x.test/" +
+                   std::to_string(i) + "|lbl>";
+            expected += "\nline " + std::to_string(i) + " cmd" + std::to_string(i) + " lbl";
+        } else {
+            raw += "line 0*\n*continued*";
+            expected += "line 0\ncontinued";
+        }
+        if (i < 47 && i % 16 == 15) {
+            raw += "\n\n";
+            expected += "\n\n";
+        }
+    }
+    model::Message m = msg(0, base::nowSecs() - 600, raw.c_str());
+    m.edited         = true;
+    expected += " (edited)";
+    const Ts                    ts = m.ts;
+    std::vector<model::Message> ms;
+    ms.push_back(std::move(m));
+    e.list->showConversation(addConv(e.store, std::move(ms)));
+    pump(8);
+
+    auto *row = static_cast<MessageRow *>(e.row(ts));
+    REQUIRE(row != nullptr);
+    CHECK(row->selectionLabels().size() > 1);
+
+    // Select from very top-left of first chunk to bottom-right of last chunk
+    // after scrolling to bottom; selectableTexts()/selectedText() must match
+    // the exact expected string.
+    const std::vector<std::string> parts =
+        selectableTexts(e.ctx, *e.store.findMessage(e.list->conversation(), ts));
+    std::string joined;
+    bool        keptLeadingNewlineLink = false;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i)
+            joined += '\n';
+        joined += parts[i];
+        if (parts[i].find("line 15 \nleading-newline-link") != std::string::npos)
+            keptLeadingNewlineLink = true;
+    }
+    CHECK(keptLeadingNewlineLink);
+    CHECK_STR(joined, expected);
+
+    // Hover across visible chunks under UI_VERIFY=1: 0 pixel mismatches.
+    auto *h = app().platform().testHooks();
+    for (SelectableText *s : row->selectionLabels()) {
+        const ui::RectF vr = s->textView().windowRect();
+        if (vr.h <= 0 || vr.y + 8 < 0 || vr.y + 8 > 560)
+            continue;
+        h->injectPointerMove(e.win->native(), {vr.x + 12, vr.y + 8});
+        pump(2);
+        h->injectPointerMove(e.win->native(), {vr.x + 120, vr.y + 8});
+        pump(2);
+    }
+    CHECK(e.win->stats().verifyMismatches == 0);
+}
+
+TEST("image: animated emoji in tall RichLabel damages only emoji rects and stops off-screen") {
+    Env e(false);
+    e.images.setAnimateEmoji(true);
+    auto *sv = e.win->root().add<ui::ScrollView>();
+    sv->style().size(400, 180).alignSelf(ui::Align::Start);
+    sv->setClipChildren(true);
+    auto *lbl = sv->content()->add<RichLabel>(e.ctx, nullptr);
+    text::AttributedText t;
+    text::Style          plain = ui::font(ui::Font::Body, ui::C::Text);
+    text::Style          box   = plain;
+    box.inlineBoxId            = 1;
+    box.boxWidth = box.boxHeight = 24;
+    t.append(":confetti:", box);
+    for (int i = 0; i < 20; ++i)
+        t.append("\nFiller line " + std::to_string(i), plain);
+    lbl->setContent(std::move(t), {}, {asset("gifs/party-confetti.gif")});
+    pump(4);
+    REQUIRE(until([&] { return e.images.pending() == 0; }));
+    pump(4);
+
+    // Wait for at least one animated frame tick; damage must be tiny compared
+    // to the tall label.
+    const long labelArea = long(lbl->width()) * long(lbl->height());
+    const bool ticked    = until(
+        [&] {
+            const int f0 = e.win->stats().frames;
+            app().pump(25);
+            return e.win->stats().frames > f0;
+        },
+        1500
+    );
+    CHECK(ticked);
+    long animDmg = 0;
+    for (const plat::Rect &r : e.win->stats().lastDamage)
+        animDmg += long(r.w) * r.h;
+    CHECK(animDmg > 0 && animDmg < labelArea / 4);
+
+    // Scroll the animated emoji off-screen: timer fires at most once for the
+    // already-pending tick, produces empty clipped damage, and then stays idle.
+    sv->scrollTo(300);
+    pump(4);
+    app().pump(200);
+    const int settled = e.win->stats().frames;
+    app().pump(150);
+    app().pump(150);
+    CHECK(e.win->stats().frames == settled);
 }

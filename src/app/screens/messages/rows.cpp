@@ -899,8 +899,12 @@ public:
         p.clipRect(body);
         const ui::PointF o = snapPx({body.x, body.y});
         _body->paint(p, o);
-        if (!_images.empty())
-            _anim.schedule(paintEmojiBoxes(_list.ctx(), p, *_body, o, _images, this));
+        if (!_images.empty()) {
+            std::vector<ui::RectF> animRects;
+            const double           next =
+                paintEmojiBoxes(_list.ctx(), p, *_body, o, _images, this, &animRects);
+            _anim.schedule(next, &animRects);
+        }
         p.restore();
         if (_body->height() > body.h) { // fade the cut into the card
             const gfx::Color bg = ui::color(C::FileChipBg);
@@ -933,6 +937,7 @@ class ReplyBar final : public ui::Clickable {
 public:
     ReplyBar(MessageList &list, const model::Message &m) : _list(list), _ts(m.ts) {
         setLook({C::None, C::None, C::None, C::None, 6});
+        setLayoutBoundary(true);
         style().row().height(36).padding(6, 0, 6, 0).spacing(6).items(Align::Center);
         Context     &ctx = list.ctx();
         const Store &st  = ctx.store;
@@ -1032,29 +1037,25 @@ private:
 // underlined under the pointer.
 class FooterLink final : public ui::Clickable {
 public:
-    explicit FooterLink(std::string text) : _text(std::move(text)) {
+    explicit FooterLink(std::string text) {
         setLook({C::None, C::None, C::None, C::None, 0});
         style().height(24).margins(0, 6, 0, 6).alignSelf(Align::Start).stack().items(Align::Center);
         _l = add<ui::Label>();
         _l->setHitTransparent(true);
-        setText(false);
+        text::Style st = ui::pxFont(15 * 0.9f, text::Weight::Bold, ui::themed(C::ReplyLink));
+        st.linkId      = 1;
+        text::AttributedText t;
+        t.append(std::move(text), st);
+        _l->setRichText(std::move(t));
     }
     bool onEvent(ui::Event &e) override {
         if (e.type == ui::EventType::PointerEnter || e.type == ui::EventType::PointerLeave)
-            setText(e.type == ui::EventType::PointerEnter);
+            _l->setUnderlinedLink(e.type == ui::EventType::PointerEnter ? 1 : 0);
         return Clickable::onEvent(e);
     }
 
 private:
-    void setText(bool underline) {
-        text::Style st = ui::pxFont(15 * 0.9f, text::Weight::Bold, ui::themed(C::ReplyLink));
-        st.underline   = underline;
-        text::AttributedText t;
-        t.append(_text, st);
-        _l->setRichText(std::move(t));
-    }
-    std::string _text;
-    ui::Label  *_l = nullptr;
+    ui::Label *_l = nullptr;
 };
 
 } // namespace
@@ -1967,6 +1968,19 @@ ui::RectF MessageRow::dismissReach() const {
     if (r.w <= 0)
         return {};
     return {r.x, r.y, r.w + 4, std::max(r.h, _attachCard->height())};
+}
+
+bool MessageRow::opaquePaint() const {
+    if (_pending)
+        return false;
+    if (_list.flashing(_ts))
+        return (ui::color(C::MentionBg) >> 24) == 0xff;
+    return (hovered() || _list.toolbarRow() == this) &&
+           (ui::color(C::SurfaceHover) >> 24) == 0xff;
+}
+
+bool MessageRow::dimsChildren() const {
+    return _pending || flag(Disabled);
 }
 
 void MessageRow::paint(gfx::Painter &p) {

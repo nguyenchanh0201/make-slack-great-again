@@ -438,7 +438,7 @@ public:
     TableViewer(std::vector<std::vector<std::string>> rows, Context *ctx)
         : _rows(std::move(rows)), _ctx(ctx) {
         if (_ctx)
-            _anim = std::make_unique<EmojiFrameTimer>(*_ctx, *this);
+            _anim = std::make_unique<EmojiFrameTimer>(*_ctx, *this, false);
         setCard(false);
         setAnchor({}, Place::Fill);
         setPaintOutset(0);

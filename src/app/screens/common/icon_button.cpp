@@ -6,6 +6,8 @@ IconButton::IconButton(gfx::Icon icon, float glyph, ui::C ink)
     : _icon(icon), _glyph(glyph), _ink(ink) {}
 
 void IconButton::setIcon(gfx::Icon icon) {
+    if (_icon == icon)
+        return;
     _icon = icon;
     update();
 }

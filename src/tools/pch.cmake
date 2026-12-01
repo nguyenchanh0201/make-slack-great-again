@@ -95,11 +95,16 @@ foreach(t ${_msga_all_targets})
 endforeach()
 
 # Files whose compile line differs from their target's: Clang rejects a PCH
-# built at another optimisation level (blend.cpp is -O2), and through a PCH
+# built at another optimisation level (blend.cpp, layout.cpp, glyph_cache.cpp
+# use -O2 in MinSizeRel), and through a PCH
 # Clang drops libstdc++'s namespace visibility from the out-of-namespace
 # __gnu_cxx::__verbose_terminate_handler definition (it came out HIDDEN).
 set_source_files_properties("${CMAKE_SOURCE_DIR}/src/gfx/blend.cpp"
     TARGET_DIRECTORY msga_gfx PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(
+    "${CMAKE_SOURCE_DIR}/src/text/layout.cpp"
+    "${CMAKE_SOURCE_DIR}/src/text/glyph_cache.cpp"
+    TARGET_DIRECTORY msga_text PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 if(TARGET msga AND EXISTS "${CMAKE_SOURCE_DIR}/src/app/crash/terminate_handler.cpp")
     set_source_files_properties("${CMAKE_SOURCE_DIR}/src/app/crash/terminate_handler.cpp"
         TARGET_DIRECTORY msga PROPERTIES SKIP_PRECOMPILE_HEADERS ON)

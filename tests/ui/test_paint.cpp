@@ -430,3 +430,97 @@ TEST("damage: colour changes and hover recolour text, never reshape it") {
     w.frame();
     CHECK(text::layoutBuilds() == n1 + 1);
 }
+
+TEST("damage: hovering a link underlines only its span rects and verifies clean at 1x and 1.5x") {
+    for (double scale : {1.0, 1.5}) {
+        Win w(400, 300);
+        plat::testing_internal::setHeadlessScale(w.native(), scale);
+        w.w->setVerify(true);
+        auto *l = w.root().add<ui::Label>();
+        l->style().padding(12);
+        text::AttributedText t;
+        text::Style          plain = ui::font(ui::Font::Body, ui::C::Text);
+        text::Style          l1    = ui::font(ui::Font::Body, ui::C::Link);
+        l1.linkId                  = 1;
+        text::Style l2             = l1;
+        l2.linkId                  = 2;
+        for (int i = 0; i < 8; ++i)
+            t.append("Line " + std::to_string(i) + " of text before any link.\n", plain);
+        t.append("Middle ", plain);
+        t.append("first", l1);
+        t.append(" then ", plain);
+        t.append("second", l2);
+        t.append("\nMore trailing lines.\nTrailing 2.\n", plain);
+        l->setRichText(std::move(t));
+        w.frame();
+        REQUIRE(l->textLayout() != nullptr);
+        const long wholeArea = long(l->width() * scale) * long(l->height() * scale);
+
+        l->setUnderlinedLink(1);
+        w.frame();
+        CHECK(w.damageArea() > 0 && w.damageArea() < wholeArea / 4);
+        l->setUnderlinedLink(2);
+        w.frame();
+        CHECK(w.damageArea() > 0 && w.damageArea() < wholeArea / 3);
+        l->setUnderlinedLink(0);
+        w.frame();
+        CHECK(w.damageArea() > 0 && w.damageArea() < wholeArea / 4);
+        CHECK(w.w->stats().verifyMismatches == 0);
+    }
+}
+
+TEST("damage: opaque child occlusion and Disabled ancestors match full repaint") {
+    for (double scale : {1.0, 1.5}) {
+        Win w(400, 300);
+        plat::testing_internal::setHeadlessScale(w.native(), scale);
+        w.w->setVerify(true);
+        auto *wrap = w.root().add<ui::View>();
+        wrap->setBackground(ui::C::Rail);
+        auto *pane = wrap->add<ui::View>();
+        pane->setBackground(ui::C::Surface);
+        pane->style().padding(20);
+        auto *btn = pane->add<ui::Button>("Inside", ui::Button::Kind::Ghost);
+        btn->style().alignSelf(ui::Align::Start);
+        w.frame();
+
+        const ui::RectF r = btn->windowRect();
+        w.move(r.x + 4, r.y + 4);
+        w.frame();
+        CHECK(w.w->stats().verifyMismatches == 0);
+
+        // Disabled ancestor dims children: occlusion culling must not skip parent fills.
+        wrap->setEnabled(false);
+        btn->update();
+        w.frame();
+        CHECK(w.w->stats().verifyMismatches == 0);
+        wrap->setEnabled(true);
+        btn->update();
+        w.frame();
+        CHECK(w.w->stats().verifyMismatches == 0);
+    }
+}
+
+TEST("damage: hovering a truncated link repaints ellipsis cleanly at 1x and 1.5x") {
+    for (double scale : {1.0, 1.5}) {
+        Win w(200, 120);
+        plat::testing_internal::setHeadlessScale(w.native(), scale);
+        w.w->setVerify(true);
+        auto *l = w.root().add<ui::Label>();
+        l->style().width(100).alignSelf(ui::Align::Start);
+        l->setMaxLines(1);
+        text::AttributedText t;
+        text::Style          st = ui::font(ui::Font::Body, ui::C::Link);
+        st.linkId               = 1;
+        t.append("Posted in #a-very-long-channel-name-that-truncates", st);
+        l->setRichText(std::move(t));
+        w.frame();
+        REQUIRE(l->textLayout() != nullptr);
+        CHECK(l->textLayout()->truncated());
+
+        l->setUnderlinedLink(1);
+        w.frame();
+        l->setUnderlinedLink(0);
+        w.frame();
+        CHECK(w.w->stats().verifyMismatches == 0);
+    }
+}

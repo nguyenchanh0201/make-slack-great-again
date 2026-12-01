@@ -536,6 +536,14 @@ public:
     // but may block on the compositor.
     virtual void   requestFrame()                            = 0;
     virtual Canvas beginPaint()                              = 0;
+    // Variant of beginPaint() for callers that will completely overwrite
+    // `willOverwrite` (physical rects) without reading old canvas pixels (no
+    // scroll blits). Multi-buffered backends may skip copying stale pixels that
+    // lie inside `willOverwrite`.
+    virtual Canvas beginPaintOverwriting(const std::vector<Rect> &willOverwrite) {
+        (void)willOverwrite;
+        return beginPaint();
+    }
     virtual void   endPaint(const std::vector<Rect> &damage) = 0;
 
     // Answer the current DropEnter/DropMove: None rejects the drop at this

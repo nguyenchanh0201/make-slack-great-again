@@ -160,6 +160,7 @@ public:
     void   setTextInput(const TextInputState &s) override;
     void   requestFrame() override;
     Canvas beginPaint() override;
+    Canvas beginPaintOverwriting(const std::vector<Rect> &willOverwrite) override;
     void   endPaint(const std::vector<Rect> &damage) override;
     void  *nativeHandle() const override { return (__bridge void *)window; }
     void   setDropAction(DropAction a) override { dropReply = a; }
@@ -351,6 +352,7 @@ public:
     void onInstanceData(int fd);
 #ifdef PLAT_TEST_HOOKS
     void confirmPanel(NSSavePanel *panel, bool sheet, bool accept); // fileDialogRespond driver
+    std::function<void(NSEvent *)> testDispatchObserver;
 #endif
     // Notification delegate callbacks (cocoa_notify.mm), on the loop thread.
     void onNotificationResponse(uint64_t id, std::string action, bool dismissed);

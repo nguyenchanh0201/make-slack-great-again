@@ -97,6 +97,29 @@ void activateTarget(
 // link's permalink). False: none for this target.
 bool showTargetMenu(Context &ctx, const LinkTarget &tg, ui::Window &w, ui::PointF windowPos);
 
+// Repaints a view that paints emoji boxes itself (paintEmojiBoxes) when
+// its animated emoji change frame — RichLabel's timer. When `subRects` is
+// true, damages only the recorded emoji rects instead of the whole view.
+class EmojiFrameTimer {
+public:
+    EmojiFrameTimer(Context &ctx, ui::View &view, bool subRects = true)
+        : _ctx(ctx), _view(view), _subRects(subRects) {}
+    ~EmojiFrameTimer();
+    void reset();
+    void schedule(
+        double ms, const std::vector<ui::RectF> *rects = nullptr
+    ); // paintEmojiBoxes' answer; < 0: nothing to do
+
+private:
+    Context                &_ctx;
+    ui::View               &_view;
+    std::vector<ui::RectF>  _rects;
+    plat::TimerId           _id       = 0;
+    double                  _dueAtMs  = 0;
+    bool                    _subRects = true;
+    bool                    _full     = false;
+};
+
 // A Label that knows what its links point at and paints custom emoji boxes.
 // Clicks go through the Context (openUrl / openConversation / openProfile).
 class RichLabel : public ui::Label, public SelectableText {
@@ -133,6 +156,8 @@ public:
     // the link menu.
     bool        onEvent(ui::Event &e) override;
     uint8_t     cursorAt(ui::PointF local) const override;
+    void        layout() override;
+    void        styleChanged() override;
     void        windowChanged() override;
     // Link hover: the URL above the pointer, at once (none when the
     // link's text is the URL itself).
@@ -141,15 +166,23 @@ public:
     bool        tooltipImmediate() const override { return true; }
 
 private:
+    // Cached per (layout pointer, local pos, text origin) so PointerMove's
+    // link check and the immediately following cursorAt() share one hitTest.
+    text::HitResult          hitAt(ui::PointF local) const;
+
     Context                 &_ctx;
     ui::View                *_waiter; // repainted when an emoji image lands
     std::vector<Target>      _targets;
     std::vector<std::string> _images;
     TargetHover              _hover;
-    plat::TimerId            _animTimer  = 0; // the next frame of an animated emoji
+    EmojiFrameTimer          _anim; // the next frame of an animated emoji
     bool                     _selectable = false;
     bool                     _codeBlock  = false;
     std::string              _pressedCode; // a press on code (not selectable): copied on release
+    mutable ui::PointF       _hitPos{};
+    mutable ui::PointF       _hitOrigin{};
+    mutable const text::Layout *_hitLayout = nullptr;
+    mutable text::HitResult  _hit{};
 };
 
 struct RichOptions {
@@ -194,30 +227,18 @@ text::AttributedText richText(
 
 // Draws the custom emoji boxes of a laid-out text at `origin` (box id i is
 // images[i - 1]), animated on the shared clock; `waiter` is repainted when
-// an image lands. Returns the ms until the next frame changes (-1: none) —
-// when to repaint for the animation.
+// an image lands. Skips boxes outside the painter clip; if `animRects` is
+// given, appends each drawn animated emoji's local rect (expanded 1 px for
+// subpixel rounding). Returns the ms until the next frame changes (-1: none).
 double paintEmojiBoxes(
     Context                        &ctx,
     gfx::Painter                   &p,
     const text::Layout             &l,
     ui::PointF                      origin,
     const std::vector<std::string> &images,
-    ui::View                       *waiter
+    ui::View                       *waiter,
+    std::vector<ui::RectF>         *animRects = nullptr
 );
-
-// Repaints a view that paints emoji boxes itself (paintEmojiBoxes) when
-// its animated emoji change frame — RichLabel's timer.
-class EmojiFrameTimer {
-public:
-    EmojiFrameTimer(Context &ctx, ui::View &view) : _ctx(ctx), _view(view) {}
-    ~EmojiFrameTimer();
-    void schedule(double ms); // paintEmojiBoxes' answer; < 0: nothing to do
-
-private:
-    Context      &_ctx;
-    ui::View     &_view;
-    plat::TimerId _id = 0;
-};
 
 // The texts of the labels buildBody makes for `mrkdwnText` (o.labels gets
 // the same ones, same order): what a selection spanning them copies, also

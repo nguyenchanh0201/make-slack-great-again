@@ -249,7 +249,9 @@ void TableGrid::paint(
     const float tw = _tableW;
     // The table's chrome: header tint, a hairline under it, row
     // rules, a 1-px frame of radius 6; no vertical lines.
-    float       y  = y0;
+    float                  y       = y0;
+    std::vector<ui::RectF> animRects;
+    double                 minNext = -1;
     for (size_t r = 0; r < _rowH.size() && y < bottom; y += _rowH[r], ++r) {
         const float rh = _rowH[r];
         if (y + rh <= top)
@@ -271,20 +273,29 @@ void TableGrid::paint(
             // white (as Label draws one).
             const uint32_t b = _base[r][c], n = uint32_t(_texts[r][c].text.size());
             const uint32_t lo = std::max(_selFrom, b), hi = std::min(_selTo, b + n);
-            if (hi > lo)
+            if (hi > lo) {
+                const ui::RectF clip = p.clipBounds();
                 for (const gfx::RectF &sr : l.selectionRects(lo - b, hi - b)) {
                     const ui::RectF rr{sr.x + o.x, sr.y + o.y, sr.w, sr.h};
+                    if (!ui::overlaps(rr, clip))
+                        continue;
                     p.save();
                     p.clipRect(rr);
                     p.fillRect(rr, ui::systemHighlight());
                     l.paintAs(p, o, 0xffffffff);
                     p.restore();
                 }
-            if (ctx && !images.empty())
-                anim->schedule(paintEmojiBoxes(*ctx, p, l, o, images, &v));
+            }
+            if (ctx && anim && !images.empty()) {
+                const double next = paintEmojiBoxes(*ctx, p, l, o, images, &v, &animRects);
+                if (next >= 0)
+                    minNext = minNext < 0 ? next : std::min(minNext, next);
+            }
             x += _colW[c];
         }
     }
+    if (anim && minNext >= 0)
+        anim->schedule(minNext, &animRects);
     p.strokeRoundRect({0, y0, tw, _tableH}, 6, 1, ui::color(C::TableBorder));
 }
 
@@ -319,9 +330,11 @@ std::string TableView::accessibleName() const {
 }
 
 void TableView::styleChanged() {
-    _grid   = TableGrid(); // the cells' colours and sizes are the style's
-    _builtW = -1;
+    _grid     = TableGrid(); // the cells' colours and sizes are the style's
+    _builtW   = -1;
+    _hitValid = false;
     _pillText.reset();
+    _anim->reset();
     View::styleChanged();
 }
 
@@ -349,6 +362,7 @@ void TableView::build(float width) {
     if (_builtW == width || (_builtW >= 0 && std::abs(width - _grid.width()) < 1))
         return;
     _builtW               = width;
+    _hitValid             = false;
     const text::Metrics m = text::metrics(ui::font(ui::Font::Body), scale);
     _grid.fit(width, 2 * kPadX + 8, m.ascent + m.descent);
 }
@@ -363,12 +377,14 @@ ui::SizeF TableView::measureContent(float aw, float) {
 }
 
 void TableView::layout() {
+    _hitValid = false;
     build(width());
 }
 
 void TableView::paint(gfx::Painter &p) {
     build(width());
-    _grid.paint(p, *this, kMarginV, -ui::kInf, ui::kInf, &_ctx, _images, _anim.get());
+    const ui::RectF clip = p.clipBounds();
+    _grid.paint(p, *this, kMarginV, clip.y - 4, clip.bottom() + 4, &_ctx, _images, _anim.get());
 }
 
 void TableView::selectText(uint32_t from, uint32_t to) {
@@ -435,9 +451,7 @@ void TableView::paintOver(gfx::Painter &p) {
     );
 }
 
-uint32_t TableView::linkAt(ui::PointF local, ui::RectF *cell) const {
-    if (pillRect().contains(local))
-        return 0;
+uint32_t TableView::linkAtRaw(ui::PointF local, ui::RectF *cell) const {
     ui::RectF      box;
     const uint32_t id = _grid.linkAt({local.x, local.y - kMarginV}, &box);
     if (id && cell) {
@@ -445,6 +459,12 @@ uint32_t TableView::linkAt(ui::PointF local, ui::RectF *cell) const {
         *cell              = {o.x, o.y, box.w, box.h};
     }
     return id;
+}
+
+uint32_t TableView::linkAt(ui::PointF local, ui::RectF *cell) const {
+    if (pillRect().contains(local))
+        return 0;
+    return linkAtRaw(local, cell);
 }
 
 // Links, mentions and channels in the cells work as in message text
@@ -460,7 +480,14 @@ bool TableView::onEvent(ui::Event &e) {
             update();
         }
         ui::RectF      cell = windowRect();
-        const uint32_t id   = move ? linkAt(e.pos, &cell) : 0;
+        const uint32_t id   = (move && !over) ? linkAtRaw(e.pos, &cell) : 0;
+        if (move) {
+            _hitPos   = e.pos;
+            _hitHand  = over || id != 0;
+            _hitValid = true;
+        } else {
+            _hitValid = false;
+        }
         if (_hover.move(_ctx, _targets, id, e.windowPos, cell, [&] {
                 return _grid.linkText(id);
             })) {
@@ -499,7 +526,10 @@ bool TableView::onEvent(ui::Event &e) {
 }
 
 uint8_t TableView::cursorAt(ui::PointF local) const {
-    if (pillRect().contains(local) || linkAt(local))
+    const bool hand = (_hitValid && _hitPos.x == local.x && _hitPos.y == local.y)
+                          ? _hitHand
+                          : (pillRect().contains(local) || linkAt(local) != 0);
+    if (hand)
         return uint8_t(plat::Cursor::Hand);
     if (_selectable)
         return uint8_t(plat::Cursor::IBeam);

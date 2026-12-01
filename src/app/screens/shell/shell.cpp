@@ -512,9 +512,23 @@ class InsetPane final : public View {
 public:
     void paint(gfx::Painter &p) override {
         const auto &pad = currentStyle().pad;
-        if (pad.r > 0 || pad.b > 0)
-            p.fillRect(bounds(), color(C::Rail));
-        p.fillRect({0, 0, width() - pad.r, height() - pad.b}, color(C::Surface));
+        const float w = width(), h = height();
+        const float cw = std::max(0.f, w - pad.r), ch = std::max(0.f, h - pad.b);
+        // Paint only the 4-px inset margin with Rail (1 px under Surface so
+        // fractional-scale AA edges overpaint solid Rail, with zero full-pane overdraw).
+        if (pad.r > 0) {
+            const float x0 = std::max(0.f, cw - 1);
+            p.fillRect({x0, 0, w - x0, h}, color(C::Rail));
+        }
+        if (pad.b > 0) {
+            const float y0 = std::max(0.f, ch - 1);
+            p.fillRect({0, y0, std::min(w, cw + 1), h - y0}, color(C::Rail));
+        }
+        if (cw > 0 && ch > 0)
+            p.fillRect({0, 0, cw, ch}, color(C::Surface));
+    }
+    bool opaquePaint() const override {
+        return (color(C::Surface) >> 24) == 0xff && (color(C::Rail) >> 24) == 0xff;
     }
     void layout() override {
         const bool edge =

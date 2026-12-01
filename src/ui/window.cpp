@@ -101,6 +101,22 @@ bool contains(RectF outer, RectF inner) {
            inner.y + inner.h <= outer.y + outer.h;
 }
 
+// Physical-pixel containment: true when every physical pixel touched by `inner`
+// lies inside the pixels 100% covered (alpha 255) by `outer`.
+bool containsPx(RectF outer, RectF inner, float s) {
+    const float ix0 = std::floor(inner.x * s + 1e-4f);
+    const float iy0 = std::floor(inner.y * s + 1e-4f);
+    const float ix1 = std::ceil(inner.right() * s - 1e-4f);
+    const float iy1 = std::ceil(inner.bottom() * s - 1e-4f);
+    if (ix1 <= ix0 || iy1 <= iy0)
+        return false;
+    const float ox0 = std::ceil(outer.x * s - 1e-4f);
+    const float oy0 = std::ceil(outer.y * s - 1e-4f);
+    const float ox1 = std::floor(outer.right() * s + 1e-4f);
+    const float oy1 = std::floor(outer.bottom() * s + 1e-4f);
+    return ox0 <= ix0 && oy0 <= iy0 && ox1 >= ix1 && oy1 >= iy1;
+}
+
 } // namespace
 
 // ── Window ──────────────────────────────────────────────────────────────────
@@ -355,14 +371,18 @@ void Window::armTooltip() {
     _tooltipTimer = 0;
     if (_buttonHeld || _hoverChain.empty())
         return;
+    bool hasTip = false;
     for (View *v : _hoverChain)
         if (!v->tooltip().empty()) {
             if (v->tooltipImmediate()) {
                 showTooltip();
                 return;
             }
+            hasTip = true;
             break;
         }
+    if (!hasTip)
+        return;
     _tooltipTimer = app()->addTimer(kTooltipDelayMs, false, [this] {
         _tooltipTimer = 0;
         showTooltip();
@@ -1011,7 +1031,25 @@ void Window::layoutPass(View *v) {
     }
 }
 
-void Window::paintTree(View *v, gfx::Painter &p, RectF dmg, float ox, float oy) {
+bool Window::coversOpaque(const View *v, RectF dmg, float ox, float oy, float s) {
+    if (!v->visible() || v->dimsChildren())
+        return false;
+    const RectF &f = v->_frame;
+    const RectF  vr{ox + f.x, oy + f.y, f.w, f.h};
+    if (!containsPx(vr, dmg, s))
+        return false;
+    if (v->opaquePaint())
+        return true;
+    // Rounded ClipChildren leaves the parent's paint visible in corners.
+    if (v->flag(View::ClipChildren) && v->_radius > 0)
+        return false;
+    for (size_t i = v->_children.size(); i-- > 0;)
+        if (coversOpaque(v->_children[i].get(), dmg, vr.x, vr.y, s))
+            return true;
+    return false;
+}
+
+void Window::paintTree(View *v, gfx::Painter &p, RectF dmg, float ox, float oy, bool dimmed) {
     if (!v->visible())
         return;
     const RectF &f = v->_frame;
@@ -1023,18 +1061,33 @@ void Window::paintTree(View *v, gfx::Painter &p, RectF dmg, float ox, float oy) 
     p.translate(f.x, f.y);
     if (v->flag(View::Disabled))
         p.setOpacity(0.45f); // disabled subtrees dim uniformly
-    v->paint(p);
-    RectF cd = dmg;
-    if (v->flag(View::ClipChildren)) {
+    const bool subDimmed = dimmed || v->dimsChildren();
+    RectF      cd        = dmg;
+    const bool clip      = v->flag(View::ClipChildren);
+    if (clip)
+        cd = intersect(dmg, {x, y, f.w, f.h});
+    size_t startIdx = 0;
+    bool   occluded = false;
+    if (!subDimmed && !(clip && v->_radius > 0) && !empty(cd)) {
+        for (size_t i = v->_children.size(); i-- > 0;) {
+            if (coversOpaque(v->_children[i].get(), dmg, x, y, _scale)) {
+                startIdx = i;
+                occluded = true;
+                break;
+            }
+        }
+    }
+    if (!occluded)
+        v->paint(p);
+    if (clip) {
         if (v->_radius > 0)
             p.clipRoundRect(v->bounds(), v->_radius); // a rounded card's corners
         else
             p.clipRect(v->bounds());
-        cd = intersect(dmg, {x, y, f.w, f.h});
     }
     if (!empty(cd))
-        for (auto &c : v->_children)
-            paintTree(c.get(), p, cd, x, y);
+        for (size_t i = startIdx; i < v->_children.size(); ++i)
+            paintTree(v->_children[i].get(), p, cd, x, y, subDimmed);
     v->paintOver(p);
     p.restore();
 }
@@ -1078,7 +1131,29 @@ void Window::onFrame(bool requested) {
 
     if (!_damage.empty() || !_blits.empty()) {
         const double tp = app()->nowMs();
-        plat::Canvas c  = _native->beginPaint();
+        _overwriteScratch.clear();
+        const double ns   = _native->scale();
+        const int    expW = std::max(1, int(std::lround(_native->size().w * ns)));
+        const int    expH = std::max(1, int(std::lround(_native->size().h * ns)));
+        if (_blits.empty() && _scale == float(ns) && _root->visible() && !_root->dimsChildren() &&
+            _root->opaquePaint() && _canvasW == expW && _canvasH == expH) {
+            const int rx0 = std::max(0, int(std::ceil(_root->_frame.x * _scale - 1e-4f)));
+            const int ry0 = std::max(0, int(std::ceil(_root->_frame.y * _scale - 1e-4f)));
+            const int rx1 = std::min(_canvasW, int(std::floor(_root->_frame.right() * _scale + 1e-4f)));
+            const int ry1 =
+                std::min(_canvasH, int(std::floor(_root->_frame.bottom() * _scale + 1e-4f)));
+            for (const RectF &d : _damage) {
+                const int x0 = std::max(rx0, int(std::floor(d.x * _scale)));
+                const int y0 = std::max(ry0, int(std::floor(d.y * _scale)));
+                const int x1 = std::min(rx1, int(std::ceil((d.x + d.w) * _scale)));
+                const int y1 = std::min(ry1, int(std::ceil((d.y + d.h) * _scale)));
+                if (x1 > x0 && y1 > y0)
+                    _overwriteScratch.push_back({x0, y0, x1 - x0, y1 - y0});
+            }
+        }
+        plat::Canvas c = _overwriteScratch.empty()
+                             ? _native->beginPaint()
+                             : _native->beginPaintOverwriting(_overwriteScratch);
         if (!c.pixels) { // the backend could not give us a buffer: try again next frame
             _blits.clear();
             damageAll();
