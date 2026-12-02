@@ -1,6 +1,7 @@
 #include "screens/shell/shell.h"
 
 #include "app/llm/service.h"
+#include "app/model/downloads.h"
 #include "app/llm/voice_input.h"
 #include "app/media/sounds.h"
 #include "app/mrkdwn/emoji.h"
@@ -20,13 +21,12 @@
 #include "screens/shell/canvas_viewer.h"
 #include "screens/shell/channel_dialogs.h"
 #include "screens/shell/context_menus.h"
+#include "screens/shell/downloads_tray.h"
 #include "screens/shell/header.h"
 #include "screens/shell/huddle_banner.h"
-#include "screens/shell/message_search.h"
 #include "screens/shell/nav_chrome.h"
 #include "screens/shell/profile_card.h"
 #include "screens/shell/shell_dialogs.h"
-#include "screens/shell/quick_switcher.h"
 #include "screens/shell/session_status_dialog.h"
 #include "screens/shell/teammate_page.h"
 #include "screens/shell/overview_page.h"
@@ -34,6 +34,7 @@
 #include "screens/shell/scheduled_page.h"
 #include "screens/shell/activity_page.h"
 #include "screens/shell/threads_page.h"
+#include "screens/shell/unified_search.h"
 #include "screens/shell/shortcuts.h"
 #include "screens/shell/shell_text.h"
 #include "screens/shell/sidebar_footer.h"
@@ -511,9 +512,23 @@ class InsetPane final : public View {
 public:
     void paint(gfx::Painter &p) override {
         const auto &pad = currentStyle().pad;
-        if (pad.r > 0 || pad.b > 0)
-            p.fillRect(bounds(), color(C::Rail));
-        p.fillRect({0, 0, width() - pad.r, height() - pad.b}, color(C::Surface));
+        const float w = width(), h = height();
+        const float cw = std::max(0.f, w - pad.r), ch = std::max(0.f, h - pad.b);
+        // Paint only the 4-px inset margin with Rail (1 px under Surface so
+        // fractional-scale AA edges overpaint solid Rail, with zero full-pane overdraw).
+        if (pad.r > 0) {
+            const float x0 = std::max(0.f, cw - 1);
+            p.fillRect({x0, 0, w - x0, h}, color(C::Rail));
+        }
+        if (pad.b > 0) {
+            const float y0 = std::max(0.f, ch - 1);
+            p.fillRect({0, y0, std::min(w, cw + 1), h - y0}, color(C::Rail));
+        }
+        if (cw > 0 && ch > 0)
+            p.fillRect({0, 0, cw, ch}, color(C::Surface));
+    }
+    bool opaquePaint() const override {
+        return (color(C::Surface) >> 24) == 0xff && (color(C::Rail) >> 24) == 0xff;
     }
     void layout() override {
         const bool edge =
@@ -679,15 +694,17 @@ public:
         composer = add<Composer>(ctx, drafts);
 #endif
     }
-    void show(ConvRef conv, Ts root) {
+    void show(ConvRef conv, Ts root, bool refresh = false) {
         this->conv = conv;
         this->root = root;
 #ifdef MSGA_HAVE_MESSAGES
-        panel->show(conv, root);
+        panel->show(conv, root, refresh);
         typing->setTarget(conv, root);
 #else
         where->setText(convTitle(_ctx.store(), conv));
         list->setTarget(conv, root);
+        if (refresh)
+            _ctx.backend.loadThread(conv, root, nullptr);
 #endif
         composer->setTarget(conv, root);
     }
@@ -860,6 +877,7 @@ Shell::Shell(
     shortcuts::setCtrlEnterSends(settings.ctrlEnterSends);
     setMarkdownFormatting(settings.markdownFormatting);
     _drafts.setStoreOf([this](const std::string &key) { return storeFor(key); });
+    ctx.drafts           = &_drafts;
     ctx.openConversation = [this](ConvRef c) { open(c); };
     ctx.openThread       = [this](ConvRef c, Ts root) { openThread(c, root); };
     ctx.closeThread      = [this] { closeThread(); };
@@ -898,6 +916,7 @@ Shell::Shell(
 #ifdef MSGA_SELF_UPDATE
     _updateBar            = screen->add<UpdateBar>();
     _updateBar->onRestart = [this] { applyUpdate(); };
+    _downloadsObserver    = model::downloads().observe([this] { syncDownloads(); });
 #endif
     auto *body = screen->add<View>();
     body->style().row().flex(1);
@@ -906,6 +925,8 @@ Shell::Shell(
     _sidebar->style().width(kListW).noShrink();
     // The visit stamps come back from the settings and go there again 1.5 s
     // after the last change (coalesced).
+    _sidebar->setClosed({_settings.closedAt.begin(), _settings.closedAt.end()});
+    _sidebar->setReopened({_settings.reopenedAt.begin(), _settings.reopenedAt.end()});
     _sidebar->setVisited({_settings.visitedAt.begin(), _settings.visitedAt.end()});
     _sidebar->onVisitedChanged = [this] {
         _ctx.app.cancelTimer(_visitedTimer);
@@ -1060,8 +1081,8 @@ Shell::Shell(
     shortcuts::install(win, Id::NavForward, [this] { navigateHistory(false); });
     shortcuts::install(win, Id::CloseFrontmost, [this] { closeFrontmost(); });
     shortcuts::install(win, Id::CloseThread, [this] { closeThreadOnEscape(); });
-    shortcuts::install(win, Id::SearchMessages, [this] { openSearch(); });
-    shortcuts::install(win, Id::QuickSwitch, [this] { showQuickSwitcher(); });
+    shortcuts::install(win, Id::SearchMessages, [this] { openUnifiedSearch(); });
+    shortcuts::install(win, Id::QuickSwitch, [this] { openUnifiedSearch(); });
     win.keyFilter = [this](const Event &e) {
         noteActivity();
         if (removeIdleSession(e))
@@ -1324,6 +1345,9 @@ void Shell::runCommand(ConvRef conv, Ts thread, const std::string &name, const s
 }
 
 Shell::~Shell() {
+    model::downloads().unobserve(_downloadsObserver);
+    if (_downloadsTray)
+        _downloadsTray->onClosed = nullptr;
     _ctx.app.cancelTimer(_errorTimer);
     for (plat::TimerId id : _resolveTimers)
         _ctx.app.cancelTimer(id);
@@ -1363,24 +1387,17 @@ Shell::~Shell() {
 }
 
 // The title strip. It continues the rail's window-wide nav gradient, so the
-// two meet without a seam. On macOS it is the unified header instead: the
-// content surface over a subtle rule, as tall as AppKit's title bar, with
-// the conversation header (or the workspace's name) in it and the native
-// traffic lights over its left end; its context menu holds "Pin
+// two meet without a seam. On macOS it is as tall as AppKit's title bar, the
+// native traffic lights over its left end; its context menu holds "Pin
 // window on top" (no pin button beside the traffic lights).
 class TitleStrip final : public View {
 public:
     void paint(gfx::Painter &p) override {
-#ifdef __APPLE__
-        p.fillRect(bounds(), color(C::Surface));
-        p.fillRect({0, height() - 1, width(), 1}, color(C::DividerSubtle));
-#else
         // A custom theme's pinned top_nav_bg is a flat title bar colour.
         if (palette(app() && app()->dark()) == Palette::Custom && customPalette().titleBarBg)
             p.fillRect(bounds(), color(C::TitleBar));
         else
             paintNavGradient(*this, p, C::Rail);
-#endif
     }
     bool onEvent(Event &e) override {
         if (e.type != EventType::ContextMenu || !onContextMenu)
@@ -1397,6 +1414,29 @@ public:
     std::function<void()>       onStyleChanged; // a theme or palette switch
 };
 
+// The title strip's "Search <workspace>" (Slack's wide bar): a press opens the
+// unified search under it.
+class SearchBar final : public Clickable {
+public:
+    explicit SearchBar(float h) {
+        style().row().flex(1).height(h).padding(10, 0).spacing(6).items(Align::Center);
+        add<IconView>(Icon::Search, 14, C::TitleBarControl)->setHitTransparent(true);
+        _text = add<Label>("", Font::Control, C::TitleBarControl);
+        _text->setMaxLines(1);
+        _text->setHitTransparent(true);
+        _text->style().flex(1);
+    }
+    void setText(std::string t) { _text->setText(std::move(t)); }
+    void paint(gfx::Painter &p) override {
+        p.fillRoundRect(
+            bounds(), 6, gfx::withAlpha(color(C::TitleBarControl), hovered() ? 0.22f : 0.16f)
+        );
+    }
+
+private:
+    Label *_text = nullptr;
+};
+
 void Shell::buildTitleBar(View *parent) {
     auto *strip = parent->add<TitleStrip>();
     _titleBar   = strip;
@@ -1406,19 +1446,24 @@ void Shell::buildTitleBar(View *parent) {
     // they sit centred in the header whatever the OS version makes of it.
     const double native = _win.native().titleBarHeight();
     _titleBarH          = native > 0 ? float(std::round(native)) : kMacTitleBarH;
-    _titleBar->style().stack().height(_titleBarH).noShrink();
-    // The fallback title while no conversation header shows: the
-    // workspace, centred in the window, clear of the traffic lights.
-    _titleLabel = _titleBar->add<Label>(tr("msga"), Font::UnifiedTitle);
-    _titleLabel->setMaxLines(1);
-    _titleLabel->setAlign(text::LayoutOptions::Align::Center);
-    _titleLabel->setHitTransparent(true);
-    _titleLabel->style().margins(112, 0, 112, 1);
+    _titleBar->style().padding(80, 0, 0, 0); // clear of the traffic lights
 #else
-    _titleBarH = kTitleBarH;
-    _titleBar->style().row().height(kTitleBarH).noShrink().items(Align::Center);
-    _titleBar->add<View>()->style().flex(1);
+    _titleBarH = kTitleBarH; // the window controls follow the bar
 #endif
+    // The bar centred, at most 640 wide, between spacers: the strip on
+    // either side stays free to drag the window by.
+    _titleBar->style()
+        .row()
+        .height(_titleBarH)
+        .noShrink()
+        .items(Align::Center)
+        .justifyContent(Justify::Center);
+    _titleBar->add<View>()->style().flex(1);
+    auto *bar = _titleBar->add<SearchBar>(std::max(_titleBarH - 12, 18.f));
+    bar->style().flex(8).margins(8, 0, 8, 0).maxW = 640;
+    _titleBar->add<View>()->style().flex(1);
+    bar->onClick          = [this] { openUnifiedSearch(); };
+    _searchBar            = bar;
     strip->onStyleChanged = [this] { syncChrome(); };
     syncChrome();
 #ifndef __APPLE__ // macOS keeps its traffic lights
@@ -1495,17 +1540,8 @@ void Shell::syncChrome() {
 
 void Shell::syncFullScreenChrome() {
 #ifdef __APPLE__
-    if (!_titleBar || !_header || !_mainPane)
-        return;
-    const bool full = _win.native().isFullscreen();
-    View      *to   = full ? _mainPane : _titleBar;
-    if (_header->parent() == to)
-        return;
-    std::unique_ptr<View> h = _header->parent()->remove(_header);
-    // Over the pane it keeps the strip's height, the tabs right under it.
-    h->style().height(_titleBarH).noShrink();
-    to->adopt(std::move(h), full ? 0 : -1);
-    _titleBar->setVisible(!full);
+    if (_titleBar)
+        _titleBar->setVisible(!_win.native().isFullscreen());
 #endif
 }
 
@@ -1575,13 +1611,8 @@ void Shell::buildMain(View *parent) {
     _mainPane->style().flex(1);
     _mainPane->style().minW = 360;
 
-#ifdef __APPLE__
-    // The header is the unified title bar's.
-    _header = _titleBar->add<ConvHeader>(_ctx, _avatars);
-#else
-    _header = _mainPane->add<ConvHeader>(_ctx, _avatars);
-#endif
-    _header->onSearch     = [this] { openSearch(); };
+    _header               = _mainPane->add<ConvHeader>(_ctx, _avatars);
+    _header->onSearch     = [this] { openUnifiedSearch(); };
     _tabs                 = _mainPane->add<ConvTabs>();
     _tabs->onSelect       = [this](int tab) { showCanvas(tab == 1); };
     // The huddle banner: under the tabs, over the messages.
@@ -1642,8 +1673,22 @@ void Shell::buildMain(View *parent) {
     auto *stack            = area->add<View>();
     stack->style().stack().flex(1);
 #ifdef MSGA_HAVE_MESSAGES
-    _messages = stack->add<screens::MessageList>(_ctx);
-    static_cast<screens::MessageList *>(_messages)->setTypingRow(false);
+    auto *ml = stack->add<screens::MessageList>(_ctx);
+    ml->setTypingRow(false);
+    ml->onJumpMiss = [this](ConvRef conv, Ts ts) {
+        const uint64_t     gen   = _jumpGen;
+        std::weak_ptr<int> alive = _agentAlive;
+        _ctx.backend.loadMessage(conv, ts, [this, alive, gen, conv, ts](bool ok, model::Message m) {
+            if (alive.expired() || gen != _jumpGen || conv != _current || !ok)
+                return;
+            if (!m.threadTs || m.threadTs == ts)
+                return;
+            openThread(conv, m.threadTs);
+            if (screens::ThreadPanel *p = static_cast<screens::ThreadPanel *>(threadPanel()))
+                p->list().jumpTo(ts);
+        });
+    };
+    _messages = ml;
 #else
     _messages = stack->add<MessageStandIn>(_ctx, _avatars);
 #endif
@@ -1666,14 +1711,6 @@ void Shell::buildMain(View *parent) {
     _typing     = area->add<TypingIndicator>(_ctx);
     _composer   = area->add<Composer>(_ctx, _drafts);
     _composer->setEnabled(false); // until a conversation is open
-    _search           = areaHost->add<MessageSearch>(_ctx);
-    // A result: the conversation opened the usual way, then the
-    // jump (it waits for the first page if that is still loading).
-    _search->onResult = [this](ConvRef conv, Ts ts) { jumpToMessage(conv, ts, 0); };
-    _search->onHidden = [this] {
-        if (_current != kNoConv)
-            _composer->edit().focus();
-    };
 
     _splitter = body->add<Splitter>([this, body, from = 0.f](float dx, bool pressed) mutable {
         // The splitter: within the range ThreadBody lays the panel out in;
@@ -1686,7 +1723,7 @@ void Shell::buildMain(View *parent) {
         const float want    = from - dx;
         const bool  full    = want >= hi + ThreadBody::kSnapW;
         if (full && !body->full()) {
-            body->setFull(true); // onCoveringChanged sees to the search and focus
+            body->setFull(true); // onCoveringChanged sees to the focus
         } else if (!full) {
             body->setFull(false);
             _settings.threadWidth = int(std::clamp(want, lo, hi));
@@ -1707,10 +1744,9 @@ void Shell::buildMain(View *parent) {
         _thread->setCovering(on);
         if (!on)
             return;
-        // The messages went: their search with them, and a focus held there
-        // (hiding them dropped it) moves to the thread's composer instead of
-        // nowhere. A focus elsewhere (a dialog, the sidebar) stays put.
-        _search->hideNow();
+        // The messages went: a focus held there (hiding them dropped it)
+        // moves to the thread's composer instead of nowhere. A focus
+        // elsewhere (a dialog, the sidebar) stays put.
         Composer *c = _thread->composer;
         if (!_win.focusView() && c->visible() && c->enabled())
             c->edit().focus();
@@ -1868,6 +1904,10 @@ void Shell::showSampleNotification(
     _sampleResult = std::move(result);
     notificationImage({workspaceIconPath()}, [this, n = std::move(n)](plat::Image img) mutable {
         n.image = std::move(img);
+#ifdef __APPLE__
+        n.silent = !_settings.notifySound;
+        n.soundName = sounds::notificationSound(_settings.soundId);
+#endif
         sampleNotificationReady(n);
     });
 }
@@ -1919,12 +1959,37 @@ void Shell::workspaceChanged() {
     loadSorts();
 }
 
+// The tray follows the list: shown with the first download, rebuilt on each
+// change, closed when the last card is dismissed. A turn later, as a card's
+// own × changes the list from inside the tray.
+void Shell::syncDownloads() {
+    if (std::exchange(_downloadsPosted, true))
+        return;
+    std::weak_ptr<int> alive = _agentAlive;
+    _ctx.app.platform().post([this, alive] {
+        if (alive.expired())
+            return;
+        _downloadsPosted = false;
+        const bool any   = !model::downloads().items().empty();
+        if (any && !_downloadsTray) {
+            auto tray      = std::make_unique<DownloadsTray>(_ctx);
+            _downloadsTray = tray.get();
+            tray->onClosed = [this] { _downloadsTray = nullptr; };
+            _win.showPopup(std::move(tray));
+        } else if (!any && _downloadsTray) {
+            _downloadsTray->close();
+        } else if (_downloadsTray) {
+            _downloadsTray->rebuild();
+        }
+    });
+}
+
 void Shell::open(ConvRef conv) {
     if (!_signedIn || conv == kNoConv || conv >= _ctx.store().conversationCount())
         return;
+    ++_jumpGen;
     leaveTeammate(); // the teammate page keeps what was typed to it
     leavePages();
-    _search->hideNow();
     showMessageArea();
     if (conv != _current && threadOpen())
         closeThread(); // a leave path: the thread composer stashes its draft
@@ -1940,6 +2005,11 @@ void Shell::open(ConvRef conv) {
     _composerSuggestion = _ctx.backend.promptSuggestion(conv); // setTarget gave it
     applyComposerAccess();
     _typing->setTarget(conv, 0);
+    // A closed DM, group DM or app opened again (search, the switcher, a
+    // link): open it on the service too, so it stays listed.
+    if (const auto &c = _ctx.store().conversation(conv);
+        !c.member && c.isDirect() && !_ctx.backend.isAgentSession(conv))
+        _ctx.backend.reopen(conv);
     _sidebar->select(conv);
     showCanvas(false);
     updateHeader();
@@ -1964,6 +2034,7 @@ void Shell::open(ConvRef conv) {
 }
 
 void Shell::leaveWorkspace() {
+    ++_jumpGen;
     leaveTeammate();
     leavePages();
     if (_activityPage)
@@ -1974,7 +2045,6 @@ void Shell::leaveWorkspace() {
         _savedPage->clear();
     if (_scheduledPage)
         _scheduledPage->clear();
-    _search->reset(); // another workspace: the query and results go
     if (threadOpen())
         closeThread(); // a leave path: the thread composer stashes its draft
     if (_thread)
@@ -2109,10 +2179,10 @@ bool Shell::navInput(const plat::Event &e) {
 }
 
 // The topmost dialog: a modal dialog (a Dialog covers the window) or the
-// quick switcher; not the Settings panel, which is kept apart.
+// search panel; not the Settings panel, which is kept apart.
 Popup *Shell::topDialog() const {
     return _win.topPopup([this](const Popup &p) {
-        return &p == _switcher || (p.place() == Popup::Place::Fill && &p != _settingsDlg);
+        return &p == _unified || (p.place() == Popup::Place::Fill && &p != _settingsDlg);
     });
 }
 
@@ -2132,15 +2202,8 @@ void Shell::closeFrontmost() {
         _win.onCloseRequested();
 }
 
-void Shell::openSearch() {
-    if (!_signedIn)
-        return;
-    showMessageArea(); // the search sits over the messages
-    _search->toggle();
-}
-
 // The messages back beside a full-width thread panel: for whatever needs them
-// on screen (a conversation opened, the search, the canvas tab, a jump). A
+// on screen (a conversation opened, the canvas tab, a jump). A
 // window too narrow for both shows them only with the thread closed.
 void Shell::showMessageArea() {
     if (!_thread)
@@ -2226,14 +2289,13 @@ bool Shell::removeIdleSession(const Event &e) {
 void Shell::openThread(ConvRef conv, Ts root) {
     if (conv != _current)
         open(conv);
-    _thread->show(conv, root); // stashes the previous thread's draft
+    _thread->show(conv, root, true); // stashes the previous thread's draft
 #ifdef MSGA_HAVE_MESSAGES
     // Its reply bar in the list says "Close thread".
     static_cast<screens::MessageList *>(_messages)->setOpenThreadRoot(root);
 #endif
     _thread->setVisible(true); // ThreadBody fits the saved width to the window
     _splitter->setVisible(true);
-    _ctx.backend.loadThread(conv, root, nullptr);
     _ctx.backend.setActiveConversation(conv, root);
     // The focus stays where it was (the reply bar that opened it).
 }
@@ -2355,7 +2417,6 @@ void Shell::showPage(Page p) {
 }
 
 void Shell::leaveConversationChrome(bool keepComposer) {
-    _search->hideNow();
     if (threadOpen())
         closeThread();
     _composer->setTarget(kNoConv, 0); // stashes the conversation's draft
@@ -2416,13 +2477,19 @@ void Shell::buildScheduledPage(View *stack) {
 void Shell::jumpToMessage(ConvRef conv, Ts ts, Ts thread) {
     if (conv == kNoConv || !ts)
         return;
-    if (conv != _current)
+    ++_jumpGen;
+    if (conv != _current) {
         open(conv);
+    } else {
+        leaveTeammate();
+        leavePages();
+        showCanvas(false);
+        showMessageArea();
+    }
     if (conv != _current)
         return;
 #ifdef MSGA_HAVE_MESSAGES
     if (!thread) {
-        showMessageArea();
         static_cast<screens::MessageList *>(_messages)->jumpTo(ts);
         return;
     }
@@ -2925,9 +2992,9 @@ void Shell::updateAttention() {
         }
     }
     unread = unread || n > 0;
-    if (n != _lastBadge)
-        _ctx.app.platform().setBadgeCount(n);
     const int tray = n > 0 ? 2 : unread ? 1 : 0;
+    if (n != _lastBadge || tray != _lastTray)
+        _ctx.app.platform().setBadgeCount(n, unread);
     if (n != _lastBadge || tray != _lastTray)
         refreshTrayIcon(n, unread);
     _lastBadge = n;
@@ -3086,35 +3153,38 @@ void Shell::openSettingsAt(uint8_t page) {
         if (r->backend->capabilities().sidebarTheme &&
             (themeKey.empty() || (r->store == &_ctx.store() && _signedIn)))
             themeKey = r->key;
-    if (!themeKey.empty() || (_running.empty() && _ctx.backend.capabilities().sidebarTheme))
-        hooks.fetchSlackTheme = [this,
-                                 themeKey](settings::SettingsDialog::Hooks::SlackThemeDone done) {
+    if (!themeKey.empty() || (_running.empty() && _ctx.backend.capabilities().sidebarTheme)) {
+        using Prefs = std::function<void(model::Backend::SidebarTheme, std::string)>;
+        // The theme and the emoji habits both come from that workspace's prefs.
+        auto prefs  = [this, themeKey](Prefs got) {
             const Running  *r = themeKey.empty() ? nullptr : findRunning(themeKey);
             model::Backend *b = r ? r->backend : themeKey.empty() ? &_ctx.backend : nullptr;
             if (!b) {
-                done({}, {}, "no_workspace");
+                got({}, "no_workspace");
                 return;
             }
-            b->loadSidebarTheme([done](model::Backend::SidebarTheme t, std::string err) {
+            b->loadSidebarTheme(std::move(got));
+        };
+        hooks.fetchSlackTheme = [prefs](settings::SettingsDialog::Hooks::SlackThemeDone done) {
+            prefs([done](model::Backend::SidebarTheme t, std::string err) {
                 done(std::move(t.iaTheme), std::move(t.legacyValues), std::move(err));
             });
         };
+        hooks.fetchSlackReactions =
+            [prefs](settings::SettingsDialog::Hooks::SlackReactionsDone done) {
+                prefs([done](model::Backend::SidebarTheme t, std::string err) {
+                    done(std::move(t.emojiUse), t.skinTone, std::move(err));
+                });
+            };
+    }
     auto *dlg = new settings::SettingsDialog(
         _ctx, _settings, std::move(hooks), settings::SettingsDialog::Page(page)
     );
     dlg->onClosed = [this, dlg] {
         if (_settingsDlg == dlg)
             _settingsDlg = nullptr;
-#ifdef __APPLE__
-        _header->setEnabled(true);
-#endif
     };
     _settingsDlg = dlg;
-#ifdef __APPLE__
-    // Settings covers the body, but the unified header is in the title bar:
-    // its actions are blocked while Settings is open.
-    _header->setEnabled(false);
-#endif
     _win.showPopup(std::unique_ptr<Popup>(dlg));
     dlg->sections().focus();
 }
@@ -3197,11 +3267,11 @@ void Shell::refreshRail() {
     _addBtn->style().margins(0, _wsStack->count() ? 16 : 0, 0, 0);
     _wsStack->update();
     updateAttention();
-    // The title: the open workspace's name, "msga" without one.
-    if (_titleLabel) {
-        const std::string &name = _ctx.store().workspaceName;
-        _titleLabel->setText(_signedIn && !name.empty() ? name : std::string(tr("msga")));
-    }
+    // The search bar: the open workspace's name, "msga" without one.
+    const std::string &ws   = _ctx.store().workspaceName;
+    const std::string  name = _signedIn && !ws.empty() ? ws : std::string(tr("msga"));
+    if (_searchBar)
+        static_cast<SearchBar *>(_searchBar)->setText(i18n::arg(tr("Search %1"), name));
 }
 
 // ── Running workspaces ──────────────────────────────────────────────────────
@@ -3264,8 +3334,8 @@ void Shell::detachWorkspace(const std::string &key) {
     // Dialogs that reach every workspace let it go.
     if (_forward)
         _forward->close();
-    if (_switcher)
-        _switcher->close();
+    if (_unified)
+        _unified->close(); // its tabs point into every workspace's Store
     if (RailTile *t = _wsStack->find(key); t && key != _activeKey)
         t->setDot(0);
     updateAttention();
@@ -3552,38 +3622,79 @@ void Shell::applySettings() {
     updateAttention();
 }
 
-void Shell::showQuickSwitcher() {
-    // Not over another dialog (nor over itself): the switcher navigates the
+void Shell::openUnifiedSearch() {
+    // Not over another dialog (nor over itself): the panel navigates the
     // window behind the backdrop.
-    if (topDialog())
+    if (!_signedIn || topDialog())
         return;
-    // One tab per running workspace, in the rail's order, each listing its
-    // member conversations by name (the visit stamps are app-wide).
-    std::vector<QuickSwitchTab> tabs;
+    // One tab per running workspace, in the rail's order, each with its
+    // member conversations most recent first (the visit stamps are app-wide).
+    std::vector<QuickSwitchTab>   tabs;
+    std::vector<model::Backend *> backends;
+    int                           openTab = -1;
     for (const LiveWorkspace &w : liveWorkspaces()) {
-        tabs.push_back({w.key, w.name, w.icon, w.store, {}});
-        if (w.store != &_ctx.store()) // the open one's comes in below
-            tabs.back().order = quickSwitchOrder(*w.store, _sidebar->visited());
+        if (w.store == &_ctx.store())
+            openTab = int(tabs.size());
+        tabs.push_back(
+            {w.key, w.name, w.icon, w.store, quickSwitchOrder(*w.store, _sidebar->visited())}
+        );
+        backends.push_back(w.backend);
     }
-    auto p = std::make_unique<QuickSwitcher>(
-        _ctx, _avatars, quickSwitchOrder(_ctx.store(), _sidebar->visited()), std::move(tabs)
+    if (openTab < 0) { // the demo, tests: the open workspace alone
+        tabs     = {QuickSwitchTab{
+            _activeKey, {}, {}, &_ctx.store(), quickSwitchOrder(_ctx.store(), _sidebar->visited())
+        }};
+        backends = {&_ctx.backend};
+        openTab  = 0;
+    }
+    tabs[size_t(openTab)].open = _current; // not a place to go back to
+    auto p                     = std::make_unique<UnifiedSearch>(
+        _ctx, _avatars, std::move(tabs), openTab, [backends](int tab) {
+            return backends[size_t(tab)];
+        }
     );
-    auto *raw       = p.get();
-    raw->onChooseIn = [this](const std::string &key, ConvRef conv) {
-        // The same path as a notification's click: the workspace, then the chat.
-        if (onSwitchWorkspace)
+    auto *raw   = p.get();
+    // A pick in another workspace's tab goes the way a notification's click
+    // does: the workspace first. False: it isn't the open one after all.
+    auto  reach = [this](const std::string &key) {
+        if (const Running *r = findRunning(key);
+            r && r->store != &_ctx.store() && onSwitchWorkspace)
             onSwitchWorkspace(key);
         const Running *r = findRunning(key);
-        if (r && r->store == &_ctx.store() && _signedIn)
+        return _signedIn && (!r || r->store == &_ctx.store());
+    };
+    raw->onOpenConv = [this, reach](const std::string &key, ConvRef conv) {
+        if (reach(key))
             open(conv);
     };
-    const SizeF ws = _win.size();
-    p->setAnchor({(ws.w - 520) / 2, 90, 520, 0}, Popup::Place::Below);
-    p->onClosed = [this, raw] {
-        if (_switcher == raw)
-            _switcher = nullptr;
+    raw->onOpenPage = [this, reach](const std::string &key, Page page) {
+        if (reach(key))
+            showPage(page);
     };
-    _switcher = raw;
+    raw->onMessageUser = [this, reach](const std::string &key, model::UserRef u) {
+        if (reach(key) && _ctx.messageUser)
+            _ctx.messageUser(u);
+    };
+    // The conversation opened the usual way, then the jump (it waits for the
+    // first page if that is still loading).
+    raw->onOpenMessage = [this, reach](const std::string &key, ConvRef conv, Ts ts, Ts thread) {
+        if (reach(key))
+            jumpToMessage(conv, ts, thread);
+    };
+    // Centred under the bar; centred near the top while the title bar is
+    // hidden (clear of the edge, where full screen's menu bar slides in).
+    const float w = p->style().w;
+    if (_searchBar && titleBarHeight() > 0) {
+        const RectF b = _searchBar->windowRect();
+        p->setAnchor({b.x + (b.w - w) / 2, b.y, w, b.h}, Popup::Place::Below);
+    } else {
+        p->setAnchor({(_win.size().w - w) / 2, 90, w, 0}, Popup::Place::Below);
+    }
+    p->onClosed = [this, raw] {
+        if (_unified == raw)
+            _unified = nullptr;
+    };
+    _unified = raw;
     _win.showPopup(std::move(p));
     raw->field().focus();
 }
@@ -3594,8 +3705,8 @@ plat::HitArea Shell::hitTest(plat::Point p) const {
     const SizeF   sz  = _win.size();
 #ifdef __APPLE__
     // AppKit resizes from its own edge zone (on and just outside the frame);
-    // ours would only leave a dead band along the unified header's edges,
-    // where the whole title bar drags.
+    // ours would only leave a dead band along the title strip's edges,
+    // where the whole strip drags.
     const bool resizable = p.y >= titleBarHeight();
 #else
     const bool resizable = true;
@@ -3624,8 +3735,8 @@ plat::HitArea Shell::hitTest(plat::Point p) const {
         return H::Client;
     const PointF pt{float(p.x), float(p.y)};
 #ifdef __APPLE__
-    // The unified header: its controls (and whatever a popup puts over it)
-    // take their presses; the title, the empty space and a dialog's backdrop
+    // The title strip: the search bar (and whatever a popup puts over it)
+    // takes its presses; the empty space beside it and a dialog's backdrop
     // drag the window. The traffic lights never get
     // here: AppKit keeps their presses (PlatNSWindow).
     View *v = _win.viewAt(pt);
@@ -3641,6 +3752,8 @@ plat::HitArea Shell::hitTest(plat::Point p) const {
     }
     return H::Client; // in a popup over the band (a menu, a card)
 #endif
+    if (_searchBar && _searchBar->windowRect().contains(pt))
+        return H::Client;
     if (_pinBtn && _pinBtn->windowRect().contains(pt))
         return H::Client;
     if (_minBtn && _minBtn->windowRect().contains(pt))
@@ -3662,6 +3775,14 @@ void Shell::storeVisited() {
         if (at >= horizon)
             _settings.visitedAt.emplace_back(id, at);
     std::sort(_settings.visitedAt.begin(), _settings.visitedAt.end()); // a stable file
+    _settings.closedAt.assign(_sidebar->closed().begin(), _sidebar->closed().end());
+    std::sort(_settings.closedAt.begin(), _settings.closedAt.end());
+    // Reopen stamps as long as visits: older ones no longer lead anything.
+    _settings.reopenedAt.clear();
+    for (const auto &[id, at] : _sidebar->reopened())
+        if (at >= horizon)
+            _settings.reopenedAt.emplace_back(id, at);
+    std::sort(_settings.reopenedAt.begin(), _settings.reopenedAt.end());
 }
 
 void Shell::loadSorts() {

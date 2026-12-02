@@ -57,12 +57,26 @@ class MessageList;
 // The link menu (Open link, Copy link) at a window point.
 void showLinkMenu(Context &ctx, ui::Window &w, ui::PointF at, const std::string &url);
 
+struct ViewerItem {
+    Ts          ts = 0;
+    model::File file;
+};
+
 // The file viewer: the picture (an image, a PDF's
 // page) on the viewer backdrop under a bar with the name and Download,
 // Forward, Open in browser, More actions and Close; Escape or a click on the
 // backdrop closes it. `list` gets the actions (null: Close only).
 ui::Popup *
 showFileViewer(Context &ctx, ui::Window &w, MessageList *list, Ts ts, const model::File &f);
+
+ui::Popup *
+showFileViewer(
+    Context                &ctx,
+    ui::Window             &w,
+    MessageList            *list,
+    std::vector<ViewerItem> items,
+    size_t                  initialIndex = 0
+);
 
 class MessageList : public ui::View {
 public:
@@ -71,7 +85,7 @@ public:
 
     void    showConversation(ConvRef conv);
     // Thread mode (the thread panel): the root, a "N replies" divider, the replies.
-    void    showThread(ConvRef conv, Ts root);
+    void    showThread(ConvRef conv, Ts root, bool refresh = false);
     void    clear(); // shows nothing, stops observing
     ConvRef conversation() const { return _conv; }
     Ts      threadRoot() const { return _root; }
@@ -114,9 +128,9 @@ public:
     // Scroll so the message is visible (search hits, permalinks); `flash`
     // briefly highlights it.
     void scrollToMessage(Ts ts, bool animated = true, bool flash = true);
-    // A search result: scrollToMessage, or — while the
-    // conversation's first page is still loading — once it is in. A target
-    // that page doesn't have is dropped; so is one the loaded list lacks.
+    // A search result: scrollToMessage, or once older pages bring it in
+    // (loaded until one reaches past it). A target the loaded span covers
+    // and lacks is dropped.
     void jumpTo(Ts ts);
 
     // "Reply in thread" from the toolbar or menu (default: Context::openThread).
@@ -124,6 +138,9 @@ public:
     // "Edit message" on one's own message; unset = no Edit item. The shell's
     // composer handles the editing itself.
     std::function<void(ConvRef, Ts)> onEdit;
+    // Called when a main-timeline jumpTo(ts) determines `ts` is not in the
+    // main conversation (neither loaded nor reachable via older history).
+    std::function<void(ConvRef, Ts)> onJumpMiss;
 
     ui::VirtualList &list() { return *_list; }
 
@@ -208,15 +225,18 @@ public:
     // them) and outlive the list.
     void downloadFile(Ts ts, const std::string &path); // the bar's Download
     void copyImage(const model::File &f);              // "Copy full image"
-    void openCsvPreview(const model::File &f);         // "Preview" (the table viewer)
-    void openReactionPicker(Ts ts, ui::RectF anchorWindowRect);
-    void openImage(const std::string &path, int w, int h);
+    // "Preview": a CSV in the table viewer, Markdown rendered (canPreview);
+    // ts: the message, for the viewer's Download (0: none).
+    void openPreview(const model::File &f, Ts ts = 0);
+    static bool canPreview(const model::File &f);
+    void        openReactionPicker(Ts ts, ui::RectF anchorWindowRect);
+    void        openImage(const std::string &path, int w, int h);
     // A message's button (MessageExtras::buttons) pressed: Backend::
     // pressButton, then a toast at the button ("Sent to the app", or
     // "Couldn't press the button: …").
-    void pressButton(Ts ts, const std::string &buttonId, ui::PointF windowPos);
-    void showToast(const std::string &text, int ms, ui::PointF windowPos);
-    void reply(Ts ts);
+    void        pressButton(Ts ts, const std::string &buttonId, ui::PointF windowPos);
+    void        showToast(const std::string &text, int ms, ui::PointF windowPos);
+    void        reply(Ts ts);
 
     // ── Internal (rows): state the rows read and the actions they take ─────
     void               applySelection(MessageRow &row) const;
@@ -266,6 +286,7 @@ private:
     void toggleQuickReaction(const std::string &name);
     void placeFileBar();
     bool applyJump();
+    bool jumpNeedsOlder() const; // the target is older than the loaded list, and more is there
 
 public:
     std::vector<Ts> threadRoots(Ts except) const; // for "Move to thread…"
@@ -341,6 +362,8 @@ private:
     uint32_t                   _bodyEpoch = 0;
     MessageRow                *_rows = nullptr; // every message row (live, kept, spare), linked
     bool                       _loadingOlder = false, _loadingThread = false, _waiting = false;
+    uint64_t                   _threadLoadGen = 0;
+    bool                       _threadLoadPending = false;
     // Selection.
     TextPos                    _selAnchor, _selFocus;
     bool                       _selDragging = false;

@@ -308,7 +308,13 @@ public:
     // True when paint() covers the whole frame with an opaque colour (a
     // background token with full alpha and square corners). Scroll areas
     // blit only then: through a transparent one, the backdrop would move.
-    bool opaqueBackground() const;
+    bool         opaqueBackground() const;
+    // True when paint() overwrites every pixel of bounds() with alpha 255
+    // (window paint occlusion culling).
+    virtual bool opaquePaint() const { return opaqueBackground(); }
+    // True when paint() dims its subtree (setOpacity < 1), preventing
+    // children from acting as opaque occluders.
+    virtual bool dimsChildren() const { return flag(Disabled); }
 
     Role                role() const { return _role; }
     void                setRole(Role r) { _role = r; }
@@ -500,7 +506,11 @@ public:
 
     // ── IME ─────────────────────────────────────────────────────────────────
     // caret in window coordinates; TextEdit calls it while focused.
-    void setTextInput(bool enabled, RectF caret);
+    void setTextInput(
+        bool                              enabled,
+        RectF                             caret,
+        std::optional<plat::TextDocument> document = std::nullopt
+    );
 
     // ── Painting ────────────────────────────────────────────────────────────
     void damage(RectF windowRect);
@@ -570,10 +580,11 @@ private:
         int   dy;
     };
 
-    void  onFrame(bool requested);
-    void  layoutPass(View *v);
-    void  paintTree(View *v, gfx::Painter &p, RectF damage, float ox, float oy);
-    View *hitAt(PointF winPos);
+    void        onFrame(bool requested);
+    void        layoutPass(View *v);
+    static bool coversOpaque(const View *v, RectF dmg, float ox, float oy, float s);
+    void        paintTree(View *v, gfx::Painter &p, RectF damage, float ox, float oy, bool dimmed = false);
+    View       *hitAt(PointF winPos);
     void  updateHover(View *target);
     bool  dispatch(View *target, Event &e); // bubbles; returns the handler via _handled
     void  pointerDown(const plat::Event &e);
@@ -606,7 +617,7 @@ private:
     std::vector<Shortcut>              _shortcuts;
     std::vector<RectF>                 _damage, _movedScratch;
     std::vector<Blit>                  _blits;
-    std::vector<plat::Rect>            _presented; // onFrame's scratch
+    std::vector<plat::Rect>            _presented, _overwriteScratch; // onFrame's scratch
     PointF                             _pointer;
     Popup                             *_tooltip      = nullptr;
     View                              *_tooltipFor   = nullptr;
@@ -618,7 +629,7 @@ private:
     // never send FocusIn; FocusOut corrects it.
     bool                               _active = true, _frameRequested = false, _inFrame = false;
     bool                               _dying = false, _textInput = false, _buttonHeld = false;
-    bool                               _focusVisible = false, _frameAgain = false;
+    bool                               _focusVisible = false, _frameAgain = false, _swallowUp = false;
     bool                               _hoverDirty = false, _pointerInside = false;
     gfx::PaintScratch                  _paintScratch; // the frame painters' working memory
 #ifdef MSGA_UI_VERIFY
@@ -628,7 +639,8 @@ private:
     double                _verifyMs = 0;
 #endif
     int   _depth = 0; // handle() nesting, for the graveyard
-    RectF _textCaret;
+    RectF                             _textCaret;
+    std::optional<plat::TextDocument> _textDoc;
     Stats _stats;
 };
 

@@ -32,6 +32,8 @@ public:
 
     // ── Content ─────────────────────────────────────────────────────────────
     const std::string &text() const { return _text; } // plain UTF-8, '\n' between lines
+    std::string        composedText() const; // visible text including the IME's pending replacement
+    void               commitComposition() { finishComposition(true); }
     bool               empty() const { return _text.empty(); }
     void               setText(std::string_view plain); // clears formats and undo history
     void               clear() { setText({}); }
@@ -79,6 +81,7 @@ public:
     // Up in an empty composer to edit the last message, …).
     std::function<bool(const Event &)> onKey;
     std::function<void()>              onChange;          // text or formats changed
+    std::function<void()> onPreeditChange; // visible composition changed, not a committed edit
     std::function<void()>              onSelectionChange; // caret/selection moved
     std::function<void(bool focused)>  onFocusChange;
     // Before a paste inserts text: the clipboard's MIME types (plat's
@@ -125,7 +128,8 @@ public:
     // paste() without onPasteMedia
     void pasteText(bool plainText = false, plat::Selection sel = plat::Selection::Clipboard);
 
-    const std::string &preedit() const { return _preedit; }
+    const std::string                          &preedit() const { return _preedit; }
+    const std::optional<plat::TextComposition> &composition() const { return _composition; }
     RectF              caretRect() const; // local coordinates
     // The caret is on the first (top) / last visual line: Up / Down can't
     // move it to another line (the composer's prompt history steps from there).
@@ -152,12 +156,13 @@ private:
     };
 
     void replace(
-        uint32_t         from,
-        uint32_t         to,
-        std::string_view ins,
-        const uint16_t  *fmt,
-        uint16_t         fillFmt,
-        EditKind         kind
+        uint32_t                       from,
+        uint32_t                       to,
+        std::string_view               ins,
+        const uint16_t                *fmt,
+        uint16_t                       fillFmt,
+        EditKind                       kind,
+        std::optional<plat::TextRange> selection = std::nullopt
     );
     void     apply(const Edit &e, bool reverse);
     void     deleteSelection(EditKind kind = EditKind::Other);
@@ -166,6 +171,7 @@ private:
     void     selectionChanged();
     void     ensureCaretVisible();
     void     updateIme();
+    void     finishComposition(bool commit);
     void     startBlink();
     void     stopBlink();
     void     setPrimarySelection();
@@ -183,6 +189,7 @@ private:
     void scanParas(uint32_t from, uint32_t end, bool last, std::vector<Para> &out) const;
     void editParas(uint32_t pos, size_t removed, size_t inserted);
     void dropParaAt(uint32_t modelPos);
+    void dropParasInRange(uint32_t from, uint32_t to);
     void dropLayouts();
     std::unique_ptr<text::Layout> buildPara(const Para &p, float w) const;
     bool                          holdsPreedit(const Para &p) const;
@@ -232,7 +239,8 @@ private:
     std::vector<std::string>      _links; // link index - 1
     std::vector<Range>            _squiggles;
     std::vector<Wave>             _waves; // placeWaves(), while _wavesValid
-    std::string                   _preedit, _placeholder;
+    std::string                          _preedit, _placeholder;
+    std::optional<plat::TextComposition> _composition;
     std::vector<Edit>             _undo, _redo;
     std::vector<Para>             _paras;
     std::unique_ptr<text::Layout> _placeholderLayout;

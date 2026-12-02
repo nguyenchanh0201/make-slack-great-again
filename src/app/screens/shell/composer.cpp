@@ -578,6 +578,7 @@ Composer::Composer(screens::Context &ctx, DraftStash &drafts) : _ctx(ctx), _draf
         updatePickList();
         scheduleSpell();
     };
+    _edit->onPreeditChange   = [this] { refreshLook(); };
     _edit->onContextMenu     = [this](uint32_t offset, PointF at) { return spellMenu(offset, at); };
     _spellObserver           = spell::Checker::instance().observe([this] { respell(); });
     _edit->onSelectionChange = [this] { updatePickList(); };
@@ -752,7 +753,7 @@ void Composer::refreshLook() {
             _micBtn->setTint(tint);
         _box->setBorder(focused ? C::FieldBorderFocus : C::FieldBorder);
     }
-    const bool active = !str::trim(_edit->text()).empty() || !_files.empty();
+    const bool active = !str::trim(_edit->composedText()).empty() || !_files.empty();
     if (active != _active) {
         _active = active;
         static_cast<SendPart *>(_sendBtn)->setActive(active);
@@ -775,8 +776,8 @@ void Composer::refreshLook() {
 bool Composer::keyDown(const Event &e) {
     using shortcuts::Id;
     using shortcuts::matches;
-    if (!_edit->preedit().empty())
-        return false; // the IME owns the keyboard while composing (TextEdit's rule)
+    if (_edit->composition() || !_edit->preedit().empty())
+        return false; // let TextEdit finish an unconsumed composition key before app shortcuts
     const uint32_t mods = e.mods & ui::kModMask;
     // Voice input first: while a dictation of ours is in flight, Escape
     // cancels it ahead of every other Escape meaning (popups, edit mode).
@@ -801,8 +802,8 @@ bool Composer::keyDown(const Event &e) {
     // A suggested reply is taken with → or Tab from the empty editor.
     if ((e.key == plat::Key::Right || e.key == plat::Key::Tab) && !mods && acceptSuggestion())
         return true;
-    // Pills are atomic: deleting into one removes the whole of it (a partly
-    // edited pill would lose its token).
+    // Pills and :emoji: shortcodes are atomic: deleting into one removes the
+    // whole of it (a partly edited token would lose its emoji/mention).
     if ((e.key == plat::Key::Backspace || e.key == plat::Key::Delete) && !mods) {
         const uint32_t a  = std::min(_edit->anchor(), _edit->caret());
         const uint32_t b  = std::max(_edit->anchor(), _edit->caret());
@@ -817,6 +818,61 @@ bool Composer::keyDown(const Event &e) {
             _edit->setSelection(from, to);
             _edit->insertText("");
             return true;
+        }
+        if (a == b && !(e.key == plat::Key::Backspace && a == 0)) {
+            const std::string &t    = _edit->text();
+            auto               code = [](char ch) {
+                return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' ||
+                       ch == '-' || ch == '+';
+            };
+            if (at < t.size()) {
+                size_t l = at, r = at + 1;
+                if (t[at] == ':') {
+                    if (at > 0 && (code(t[at - 1]) || t[at - 1] == ':'))
+                        l = at - 1;
+                    else
+                        r = at + 1;
+                }
+                while (l > 0 && t[l] != ':' && (code(t[l]) || t[l] == ':'))
+                    --l;
+                if (l > 0 && t[l] == ':' && t[l - 1] == ':') {
+                    // Skin-tone suffix "::skin-tone-N": keep walking to the opening ":".
+                    --l;
+                    while (l > 0 && code(t[l - 1]))
+                        --l;
+                    if (l > 0 && t[l - 1] == ':')
+                        --l;
+                }
+                while (r <= t.size() && t[r - 1] != ':' && r < t.size() &&
+                       (code(t[r]) || t[r] == ':'))
+                    ++r;
+                if (r <= t.size() && t[r - 1] == ':' && r < t.size() && t[r] == ':') {
+                    // Crossed into "::skin-tone-N:" from the left.
+                    ++r;
+                    while (r < t.size() && (code(t[r]) || t[r] == '-'))
+                        ++r;
+                    if (r < t.size() && t[r] == ':')
+                        ++r;
+                }
+                if (l < r && r - l >= 3 && t[l] == ':' && t[r - 1] == ':') {
+                    const std::string_view inner(t.data() + l + 1, r - l - 2);
+                    const size_t           tone = inner.find("::");
+                    const std::string_view base =
+                        tone == std::string_view::npos ? inner : inner.substr(0, tone);
+                    bool valid = !base.empty();
+                    for (char ch : base)
+                        valid &= code(ch);
+                    if (valid &&
+                        (tone == std::string_view::npos ||
+                         str::startsWith(inner.substr(tone), "::skin-tone-")) &&
+                        (!emoji::toUnicode(base).empty() ||
+                         _ctx.store().customEmoji().contains(std::string(base)))) {
+                        _edit->setSelection(uint32_t(l), uint32_t(r));
+                        _edit->insertText("");
+                        return true;
+                    }
+                }
+            }
         }
     }
     if (matches(Id::SendMessage, e)) {
@@ -1234,6 +1290,7 @@ bool Composer::acceptSuggestion() {
 }
 
 void Composer::stashNow() {
+    _edit->commitComposition();
     // While editing, the draft is the one set aside, not the message.
     _drafts.stash(
         _key,
@@ -1248,6 +1305,7 @@ void Composer::beginEdit(model::Ts ts) {
     const model::Message *m = _ctx.store().findMessage(_key.conv, ts);
     if (!m || m->user != _ctx.store().me || m->user == model::kNoUser)
         return;
+    _edit->commitComposition();
     if (!_editTs)
         _editStash = _edit->empty() ? std::string() : _edit->html();
     _editTs = ts;
@@ -1352,6 +1410,7 @@ void Composer::redialect(bool toMarkdown) {
 }
 
 bool Composer::send() {
+    _edit->commitComposition();
     if (onSendRequest) // an embedded composer (the forward dialog's)
         return onSendRequest();
     // CommonMark habits become mrkdwn, and
@@ -2019,6 +2078,7 @@ void Composer::openSchedule() {
             );
         return;
     }
+    _edit->commitComposition();
     if (str::trim(_edit->text()).empty())
         return;
     std::weak_ptr<int> alive = _alive;

@@ -108,8 +108,18 @@ public:
     void                  setVisited(VisitStamps stamps);
     const VisitStamps    &visited() const { return _visited; }
     void                  clearVisited(); // Settings → "Clear state"
+    // DMs and apps closed here (×, Close), and when: hidden until a newer
+    // message or opened again, whatever the service lists. Saved with the
+    // visit stamps (Settings::closedAt; onVisitedChanged fires).
+    void                  setClosed(VisitStamps stamps);
+    const VisitStamps    &closed() const { return _closed; }
+    // DMs and apps opened again after a close, and when: that counts as
+    // their latest activity (they lead their section). Saved the same way
+    // (Settings::reopenedAt).
+    void                  setReopened(VisitStamps stamps);
+    const VisitStamps    &reopened() const { return _reopened; }
     std::function<void()> onVisitedChanged;
-    // Each section's sort by its key (sectionKey; plain ones left out). The
+    // Each section's sort by its key (sectionKey; defaults left out). The
     // shell keeps them per workspace and sets them on a switch;
     // onSortsChanged fires when the section menu changed one.
     using Sorts = std::unordered_map<std::string, SectionSort>;
@@ -129,9 +139,11 @@ public:
 
     // What a row shows (tests, and the tray/badge code).
     struct RowState {
-        bool exists = false, visible = false, bold = false, dot = false, selected = false;
-        int  badge  = 0;
-        int  huddle = 0; // a live huddle's pill: its participant count (1 when none listed)
+        bool        exists = false, visible = false, bold = false, dot = false, selected = false;
+        int         badge  = 0;
+        int         huddle = 0; // a live huddle's pill: its participant count (1 when none listed)
+        std::string draft;      // the draft pen's tooltip ("" = no pen)
+        std::string status;     // the status emoji's tooltip ("" = no emoji)
     };
     RowState                 rowState(model::ConvRef conv) const;
     // Tests: how many times the rows were rebuilt, and a row's identity (the
@@ -182,6 +194,8 @@ public:
     bool activityUnread() const; // the Activity entry is bright (Store::unreadActivity)
     // A click on a row's huddle pill (tests): false when it shows none.
     bool joinHuddle(model::ConvRef conv);
+    // A click on a row's close button (tests): false when it has none.
+    bool closeRow(model::ConvRef conv);
     bool scheduledShown() const; // tests
     // The Team section's rows, top to bottom (tests): role ids.
     std::vector<std::string> teammates() const;
@@ -233,6 +247,7 @@ private:
     void               addChannelsMenu(ui::PointF at);
     void               sectionMenu(SectionHeader *h, ui::PointF at); // More actions
     SectionSort        sortOf(const SectionHeader *h) const;
+    static SectionSort defaultSort(const std::string &key);
     // The order a section's conversations show in under `sort`: indexes
     // into `rows` (as listed; unchanged when plain).
     std::vector<size_t>
@@ -248,7 +263,10 @@ private:
     SidebarFooter                         *_footer = nullptr;
     Menus                                 *_menus  = nullptr;
     std::vector<ConvRow *>                 _rows;
-    std::vector<ConvRow *>                 _rowOf; // by ConvRef: the row, else null
+    std::vector<ConvRow *>                 _rowOf;    // by ConvRef: the row, else null
+    VisitStamps                            _reopened; // conv id → epoch secs
+    model::Ts                              reopenedAt(model::ConvRef c) const;
+    std::vector<char>                      _wasMember; // by ConvRef, as last seen
     std::vector<TeammateRow *>             _teamRows;
     std::vector<model::Backend::AgentRole> _team; // as last listed (rebuild)
     std::string                            _selectedTeammate;
@@ -259,6 +277,7 @@ private:
     ui::View                *_activityRow = nullptr;
     Nav                      _navSelected = Nav::None;
     VisitStamps              _visited; // opened here (visit stamps)
+    VisitStamps              _closed;  // closed here: when (epoch secs)
     Sorts                    _sorts;
     Filters                  _filters;
     model::ConvRef           _selected        = model::kNoConv;

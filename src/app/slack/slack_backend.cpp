@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <list>
 #include <memory>
 #include <tuple>
 #include <unordered_set>
@@ -45,28 +46,35 @@ namespace {
 // the roster lacks (a new DM or channel) or drops a member one (left or
 // closed elsewhere), at most every kRosterSoonestGapMs, and otherwise every
 // kRosterFallbackGapMs for renames and topics.
-constexpr int64_t     kRosterReloadGapMs      = 60'000;
-constexpr int64_t     kRosterSoonestGapMs     = 10'000;
-constexpr int64_t     kRosterFallbackGapMs    = 15 * 60'000;
-constexpr int64_t     kDirectoryGapMs         = 10 * 60'000; // the channel browser's list
-constexpr int64_t     kCountsPollGapMs        = 10'000;
-constexpr int64_t     kThreadsPollGapMs       = 20'000;
-constexpr int64_t     kBackgroundPollGapMs    = 2 * 60'000;
-constexpr int64_t     kPresencePollGapMs      = 60'000;
-constexpr int64_t     kAwayProbeGapMs         = 5 * 60'000; // a posting "away" author, per user
+constexpr int64_t     kRosterReloadGapMs       = 60'000;
+constexpr int64_t     kRosterSoonestGapMs      = 10'000;
+constexpr int64_t     kRosterFallbackGapMs     = 15 * 60'000;
+constexpr int64_t     kDirectoryGapMs          = 10 * 60'000; // the channel browser's list
+constexpr int64_t     kCountsPollGapMs         = 10'000;
+constexpr int64_t     kThreadsPollGapMs        = 20'000;
+constexpr int64_t     kBackgroundPollGapMs     = 2 * 60'000;
+constexpr int64_t     kPresencePollGapMs       = 60'000;
+constexpr int64_t     kAwayProbeGapMs          = 5 * 60'000; // a posting "away" author, per user
 // The open chat of a session workspace while the window is hidden: client.counts
 // still brings it forward the moment it moves (applyActivity).
-constexpr int64_t     kHiddenOpenPollGapMs    = 60'000;
-constexpr int64_t     kSelfPresenceGapMs      = 60'000; // _selfPresenceTimer
-constexpr int64_t     kStarredGapMs           = 5 * 60'000;
-constexpr int64_t     kSavedGapMs             = 5 * 60'000; // kRemindersRefreshGapMs
-constexpr int64_t     kScheduledGapMs         = 5 * 60'000; // ones scheduled elsewhere
-constexpr int64_t     kScheduledSentSlackMs   = 15'000;     // re-list this long after one is due
-constexpr int64_t     kUsersRefreshGapMs      = 24 * 60 * 60'000;
-constexpr int64_t     kLookupRetryTransientMs = 10 * 60'000; // a failed users.info after a 5xx
-constexpr int64_t     kDmSweepGapSecs         = 12 * 3600;   // across restarts, via the cache
-constexpr int         kOffRosterProbeMs       = 90'000;
-constexpr int         kPacedMs                = 1200; // the _infoApi background lane
+constexpr int64_t     kHiddenOpenPollGapMs     = 60'000;
+constexpr int64_t     kSelfPresenceGapMs       = 60'000; // _selfPresenceTimer
+// A session workspace while its RTM link is up: events deliver, polls are a
+// safety net (the open chat's misses re-establish the socket). Equal to
+// kReestablishGapMs (slack_realtime.cpp): live misses re-establish at most once a minute.
+constexpr int64_t     kLiveOpenPollGapMs       = 60'000;
+constexpr int64_t     kLiveBackgroundPollGapMs = 10 * 60'000;
+constexpr int64_t     kMissGraceUs             = 10'000'000; // a poll racing the event
+constexpr int64_t     kStarredGapMs            = 5 * 60'000;
+constexpr int64_t     kSavedGapMs              = 5 * 60'000; // kRemindersRefreshGapMs
+constexpr int64_t     kScheduledGapMs          = 5 * 60'000; // ones scheduled elsewhere
+constexpr int64_t     kScheduledSentSlackMs    = 15'000;     // re-list this long after one is due
+constexpr int64_t     kUsersRefreshGapMs       = 24 * 60 * 60'000;
+constexpr int64_t     kLookupRetryTransientMs  = 10 * 60'000; // a failed users.info after a 5xx
+constexpr int64_t     kDmSweepGapSecs          = 12 * 3600;   // across restarts, via the cache
+constexpr int         kOffRosterProbeMs        = 90'000;
+constexpr int         kPacedMs                 = 1200; // the _infoApi background lane
+constexpr int         kReleaseMs   = 1000; // a throttled method's queue, after its cooldown
 constexpr int         kPresenceHot = 8, kPresenceRotate = 4;
 constexpr int         kMaxDiffPolls = 8, kCountsFailureLimit = 3;
 constexpr int         kMaxThreadInjects = 12, kMaxThreadBacklog = 3;
@@ -136,26 +144,45 @@ struct SlackBackend::Read {
     int64_t       speed = 1; // MSGA_SLACK_TEST_SPEEDUP: tests compress every delay
 
     // ── Plumbing ────────────────────────────────────────────────────────────
-    enum class Lane : uint8_t { Normal, Background };
+    // Urgent: a Normal read the user waits on, first out of a throttled
+    // method's queue. Write: a Normal-lane write safe to repeat (readCall's
+    // writes), never merged with another call.
+    enum class Lane : uint8_t { Normal, Background, Urgent, Write };
+    using ObservedDone = std::function<
+        void(const json::Document &, const std::string &, const readstate::DispatchContext &)>;
     struct Call {
-        std::string method, form;
-        ApiDone     done;
-        int         attempt = 0;
-        Lane        lane    = Lane::Normal;
-        bool        quiet   = false; // a 429 waits without the banner
+        std::string                method, form;
+        ObservedDone               done;
+        int                        attempt = 0;
+        Lane                       lane    = Lane::Normal;
+        bool                       quiet   = false; // a 429 waits without the banner
+        int                        normals = 0;     // Normal-lane callers this call answers
+        uint64_t                   seq           = 0;     // call order: 429 retries keep it
+        uint64_t                   dispatchEpoch = 0;     // _readEpoch at actual HTTP dispatch
+        readstate::DispatchContext dispatchContext;
+        bool                       retry         = false; // held after its own 429 (heads the queue)
     };
-    model::OneShotTimers                     timers{b._app}; // pending one-shots
-    plat::TimerId                            tickTimer = 0;
-    std::deque<Call>                         paced;
+    uint64_t                                                   nextSeq           = 0;
+    uint64_t                                                   lastDispatchEpoch = 0;
+    model::OneShotTimers                                       timers{b._app}; // pending one-shots
+    plat::TimerId                                              tickTimer = 0;
+    std::deque<Call>                                           paced;
     // The queued (not yet issued) paced calls by method + form: a repeat
     // joins the queued one instead of costing another request. Deque
     // references survive push_back/pop_front of other elements.
-    std::unordered_map<std::string, Call *>  pacedByKey;
-    bool                                     pacedBusy     = false;
+    std::unordered_map<std::string, Call *>                    pacedByKey;
+    bool                                                       pacedBusy     = false;
     // Normal-lane calls not yet answered (in flight, backing off or waiting
     // out a 429): the paced lane holds while any is.
-    int                                      normalPending = 0;
-    std::unordered_map<std::string, int64_t> readyAt; // per-method 429 cooldown
+    int                                                        normalPending = 0;
+    std::unordered_map<std::string, int64_t>                   readyAt; // per-method 429 cooldown
+    // Calls of a throttled method waiting out its cooldown, released one per
+    // kReleaseMs so they don't trip the limit again together. A repeat of a
+    // held read (method + form) joins it, like pacedByKey. A method is here
+    // exactly while its release timer is pending. A list: urgent calls are
+    // inserted mid-queue and heldByKey's iterators must survive that.
+    std::unordered_map<std::string, std::list<Call>>           held;      // by method
+    std::unordered_map<std::string, std::list<Call>::iterator> heldByKey; // method + form
 
     int64_t now() const { return base::monotonicMs() * speed; }
     void    later(int64_t ms, std::function<void()> fn);
@@ -166,15 +193,29 @@ struct SlackBackend::Read {
         Lane        lane  = Lane::Normal,
         bool        quiet = false
     );
-    void issue(Call c);
-    void pumpPaced();
+    void callObserved(
+        std::string  method,
+        std::string  form,
+        ObservedDone done,
+        Lane         lane  = Lane::Normal,
+        bool         quiet = false
+    );
+    void        issue(Call c);
+    void        send(Call c);
+    static void join(Call &queued, Call c);
+    void        hold(Call c, bool front);
+    void        release(const std::string &method);
+    void        pumpPaced();
+    using ObservedPage =
+        std::function<void(const json::Value &, const readstate::DispatchContext &)>;
     struct Pager {
         std::string                              method, form, key;
-        std::function<void(const json::Value &)> onPage;
+        ObservedPage                             onPage;
         std::function<void(const std::string &)> onDone;
         int                                      maxPages = 0, pages = 0; // 0: no cap
-        Lane                                     lane  = Lane::Normal;
-        bool                                     quiet = false;
+        uint64_t                                 minEpoch = UINT64_MAX;
+        Lane                                     lane     = Lane::Normal;
+        bool                                     quiet    = false;
     };
     // maxPages > 0: a backstop against a cursor loop (a server repeating the
     // same next_cursor forever); reaching it fails with "page_limit". quiet:
@@ -184,6 +225,16 @@ struct SlackBackend::Read {
         std::string                              form,
         std::string                              key,
         std::function<void(const json::Value &)> onPage,
+        std::function<void(const std::string &)> onDone,
+        int                                      maxPages = 0,
+        Lane                                     lane     = Lane::Normal,
+        bool                                     quiet    = false
+    );
+    void paginateObserved(
+        std::string                              method,
+        std::string                              form,
+        std::string                              key,
+        ObservedPage                             onPage,
         std::function<void(const std::string &)> onDone,
         int                                      maxPages = 0,
         Lane                                     lane     = Lane::Normal,
@@ -216,7 +267,7 @@ struct SlackBackend::Read {
     void                          loadConversations(std::function<void(const std::string &)> done);
     void                          loadViaWebClient(std::function<void(const std::string &)> done);
     void                          loadChannelDirectory();
-    void                          applyRoster(std::vector<model::Conversation> convs);
+    void                          applyRoster(std::vector<readstate::ConversationObservation> convs);
     void                          fixGroupMembers();
     void                          enrichDmActivity();
     void                          loadEmoji();
@@ -352,8 +403,30 @@ struct SlackBackend::Read {
 
     void tick();
     void pollUnreadCounts();
+    void confirmMainReadState(std::vector<std::string> channels);
+    void confirmMainReadStateFromHistory(const std::string &channel);
+    void confirmMainReadStateFromHistoryBatch(
+        std::vector<std::pair<std::string, uint64_t>> batch,
+        size_t                                        idx,
+        std::function<void()>                         done
+    );
+    struct HistScan;
+    void scanMainReadHistoryPage(
+        const std::string                &channel,
+        uint64_t                          capGen,
+        Ts                                cursor,
+        std::optional<Ts>                 infoLatest,
+        std::string                       pageCursor,
+        std::shared_ptr<HistScan>         scan,
+        std::function<void()>             done
+    );
     // fromCounts: a client.counts snapshot (else the roster's own numbers).
-    void applyActivity(const std::vector<mapjson::Counts> &snapshot, bool fromCounts);
+    void applyActivity(
+        const std::vector<mapjson::Counts> &snapshot,
+        bool                                fromCounts,
+        const readstate::DispatchContext   &context = {},
+        const std::vector<readstate::DispatchContext> *perEntryContexts = nullptr
+    );
     void pollConversation(ConvRef c, bool foreground, Ts hint = 0);
     void pollThreadReplies();
     void pollThreadSubs();
@@ -379,7 +452,12 @@ struct SlackBackend::Read {
     void    loadSubThread(const mapjson::ThreadSub &t, std::function<void(FollowedThread)> done);
     ConvRef nextBackgroundTarget();
     bool    inject(ConvRef c, model::Message m, bool parentIsMe);
-    void    carryLocal(model::Conversation &fresh, const model::Conversation &old) const;
+    readstate::ReadDecision carryLocal(
+        model::Conversation              &fresh,
+        const model::Conversation        &old,
+        const readstate::Observation     *obs     = nullptr,
+        const readstate::DispatchContext *context = nullptr
+    ) const;
 
     // ── Watched threads (Backend::watchThread) ──────────────────────────────
     struct Watch {
@@ -442,8 +520,23 @@ void SlackBackend::Read::later(int64_t ms, std::function<void()> fn) {
 void SlackBackend::Read::call(
     std::string method, std::string form, ApiDone done, Lane lane, bool quiet
 ) {
+    ObservedDone wrapped;
+    if (done)
+        wrapped = [done = std::move(done)](
+                      const json::Document &doc,
+                      const std::string    &err,
+                      const readstate::DispatchContext &
+                  ) { done(doc, err); };
+    callObserved(std::move(method), std::move(form), std::move(wrapped), lane, quiet);
+}
+
+void SlackBackend::Read::callObserved(
+    std::string method, std::string form, ObservedDone done, Lane lane, bool quiet
+) {
     Call c{std::move(method), std::move(form), std::move(done), 0, lane, quiet};
-    if (lane == Lane::Normal) {
+    c.normals = lane != Lane::Background;
+    c.seq     = ++nextSeq;
+    if (lane != Lane::Background) {
         ++normalPending;
         issue(std::move(c));
         return;
@@ -455,19 +548,7 @@ void SlackBackend::Read::call(
     if (const auto it = pacedByKey.find(key); it != pacedByKey.end()) {
         // The same call is already waiting (a presence round while the lane
         // is held): one request answers both callers.
-        Call &queued = *it->second;
-        if (c.done) {
-            if (!queued.done) {
-                queued.done = std::move(c.done);
-            } else {
-                queued.done = [a = std::move(queued.done), b = std::move(c.done)](
-                                  const json::Document &doc, const std::string &err
-                              ) {
-                    a(doc, err);
-                    b(doc, err);
-                };
-            }
-        }
+        join(*it->second, std::move(c));
         return;
     }
     paced.push_back(std::move(c));
@@ -492,14 +573,98 @@ void SlackBackend::Read::pumpPaced() {
 }
 
 void SlackBackend::Read::issue(Call c) {
-    // Slack throttles per method: only this method waits out Retry-After.
-    if (const auto it = readyAt.find(c.method); it != readyAt.end() && it->second > now()) {
-        const int64_t wait = it->second - now();
-        later(wait, [this, c = std::move(c)]() mutable { issue(std::move(c)); });
+    // Slack throttles per method: only this method waits out Retry-After,
+    // and it stays queued behind the method's held calls until they're out.
+    const auto it = readyAt.find(c.method);
+    if ((it != readyAt.end() && it->second > now()) || held.contains(c.method)) {
+        hold(std::move(c), false);
         return;
     }
+    send(std::move(c));
+}
+
+void SlackBackend::Read::hold(Call c, bool front) {
+    std::string key   = str::concat({c.method, "\n", c.form});
+    const auto  dup   = c.lane == Lane::Write ? heldByKey.end() : heldByKey.find(key);
+    const bool  fresh = !held.contains(c.method);
+    if (fresh)
+        later(std::max<int64_t>(readyAt[c.method] - now(), 0), [this, m = c.method] {
+            release(m);
+        });
+    std::list<Call> &q    = held[c.method];
+    // Urgent: after the head (a throttled retry), the other retries and the
+    // urgent calls before it.
+    auto             spot = [&q] {
+        auto at = q.empty() ? q.end() : std::next(q.begin());
+        while (at != q.end() && (at->retry || at->lane == Lane::Urgent))
+            ++at;
+        return at;
+    };
+    // A 429 retry: back in call order among the queued (two in flight
+    // together come back in the order they were made, whatever their answers').
+    auto inOrder = [&q](uint64_t seq) {
+        return std::find_if(q.begin(), q.end(), [seq](const Call &x) { return x.seq > seq; });
+    };
+    if (dup != heldByKey.end()) {
+        const bool promote = c.lane == Lane::Urgent && dup->second->lane != Lane::Urgent;
+        join(*dup->second, std::move(c));
+        if (promote && dup->second != q.begin())
+            q.splice(spot(), q, dup->second);
+        return;
+    }
+    const bool urgent = c.lane == Lane::Urgent;
+    c.retry           = front;
+    const auto at     = q.insert(front ? inOrder(c.seq) : urgent ? spot() : q.end(), std::move(c));
+    if (at->lane != Lane::Write)
+        heldByKey.emplace(std::move(key), at);
+}
+
+void SlackBackend::Read::join(Call &queued, Call c) {
+    // One request answers both callers.
+    queued.normals += c.normals;
+    queued.quiet = queued.quiet && c.quiet;
+    if (c.lane == Lane::Urgent)
+        queued.lane = Lane::Urgent;
+    if (!c.done)
+        return;
+    if (!queued.done) {
+        queued.done = std::move(c.done);
+        return;
+    }
+    queued.done = [a = std::move(queued.done), b = std::move(c.done)](
+                      const json::Document             &doc,
+                      const std::string                &err,
+                      const readstate::DispatchContext &ctx
+                  ) {
+        a(doc, err, ctx);
+        b(doc, err, ctx);
+    };
+}
+
+void SlackBackend::Read::release(const std::string &method) {
+    std::list<Call> &q = held[method];
+    // A second 429 meanwhile pushed the cooldown out: wait that out first.
+    if (const int64_t wait = readyAt[method] - now(); wait > 0) {
+        later(wait, [this, method] { release(method); });
+        return;
+    }
+    Call c = std::move(q.front());
+    q.pop_front();
+    if (c.lane != Lane::Write)
+        heldByKey.erase(str::concat({c.method, "\n", c.form}));
+    if (q.empty())
+        held.erase(method);
+    else
+        later(kReleaseMs, [this, method] { release(method); });
+    send(std::move(c));
+}
+
+void SlackBackend::Read::send(Call c) {
     const std::string method = c.method, form = c.form;
     const bool        quiet = c.quiet;
+    // Invariant: captureReadDispatch runs at actual API dispatch (and each retry), never at queue time.
+    c.dispatchContext       = b.captureReadDispatch();
+    c.dispatchEpoch         = c.dispatchContext.readEpoch;
     b.issueApi(
         method,
         form,
@@ -510,7 +675,7 @@ void SlackBackend::Read::issue(Call c) {
                     "slack", "%s rate-limited, retrying in %llds", c.method.c_str(), (long long)secs
                 );
                 readyAt[c.method] = now() + secs * 1000;
-                later(secs * 1000, [this, c = std::move(c)]() mutable { issue(std::move(c)); });
+                hold(std::move(c), true); // first out once the cooldown ends
                 return;
             }
             // Transient Slack errors and lost connections: a bounded backoff
@@ -524,11 +689,13 @@ void SlackBackend::Read::issue(Call c) {
                 later(delay, [this, c = std::move(c)]() mutable { issue(std::move(c)); });
                 return;
             }
-            const bool held  = c.lane == Lane::Normal && --normalPending == 0;
+            const bool holds = c.normals > 0 && (normalPending -= c.normals) == 0;
             const auto alive = b._alive; // `done` may end the backend
+            lastDispatchEpoch = c.dispatchContext.readEpoch;
+            const auto ctx    = c.dispatchContext;
             if (c.done)
-                c.done(doc, err);
-            if (held && *alive)
+                c.done(doc, err, ctx);
+            if (holds && *alive)
                 pumpPaced();
         },
         false,
@@ -566,6 +733,33 @@ void SlackBackend::Read::paginate(
     Lane                                     lane,
     bool                                     quiet
 ) {
+    ObservedPage wrapped;
+    if (onPage)
+        wrapped = [onPage = std::move(onPage)](
+                      const json::Value &v, const readstate::DispatchContext &
+                  ) { onPage(v); };
+    paginateObserved(
+        std::move(method),
+        std::move(form),
+        std::move(key),
+        std::move(wrapped),
+        std::move(onDone),
+        maxPages,
+        lane,
+        quiet
+    );
+}
+
+void SlackBackend::Read::paginateObserved(
+    std::string                              method,
+    std::string                              form,
+    std::string                              key,
+    ObservedPage                             onPage,
+    std::function<void(const std::string &)> onDone,
+    int                                      maxPages,
+    Lane                                     lane,
+    bool                                     quiet
+) {
     auto p      = std::make_shared<Pager>(Pager{
         std::move(method), std::move(form), std::move(key), std::move(onPage), std::move(onDone)
     });
@@ -583,20 +777,25 @@ void SlackBackend::Read::pageFrom(std::shared_ptr<Pager> p, std::string cursor) 
     std::string form = p->form;
     if (!cursor.empty())
         form.append(str::concat({form.empty() ? "" : "&", "cursor=", net::percentEncode(cursor)}));
-    call(
+    callObserved(
         p->method,
         std::move(form),
-        [this, p](const json::Document &doc, const std::string &err) {
+        [this, p](
+            const json::Document &doc, const std::string &err, const readstate::DispatchContext &ctx
+        ) {
             if (!err.empty()) {
                 p->onDone(err);
                 return;
             }
+            p->minEpoch = std::min(p->minEpoch, ctx.readEpoch);
             const json::Value root = doc.root();
-            p->onPage(root[p->key]);
+            p->onPage(root[p->key], ctx);
             const std::string_view next = root["response_metadata"]["next_cursor"].str();
-            if (next.empty())
+            if (next.empty()) {
+                lastDispatchEpoch = p->minEpoch;
                 p->onDone({});
-            else if (p->lane == Lane::Normal && !paced.empty())
+            }
+            else if (p->lane != Lane::Background && !paced.empty())
                 // A long listing lets the paced lane in between its pages
                 // (it only moves while no Normal call is outstanding).
                 later(0, [this, p, next = std::string(next)] { pageFrom(p, next); });
@@ -878,11 +1077,11 @@ void SlackBackend::Read::loadConversations(std::function<void(const std::string 
         loadViaWebClient(std::move(done));
         return;
     }
-    auto acc = std::make_shared<std::vector<model::Conversation>>();
+    auto acc = std::make_shared<std::vector<readstate::ConversationObservation>>();
     // users.conversations: only what I'm in (conversations.list pages through
     // every public channel of the workspace — thousands in a big one — on its
     // tight Tier 2; the channel browser asks for those: loadChannelDirectory).
-    paginate(
+    paginateObserved(
         "users.conversations",
         teamForm(
             {{"types", "public_channel,private_channel,im,mpim"},
@@ -890,11 +1089,15 @@ void SlackBackend::Read::loadConversations(std::function<void(const std::string 
              {"limit", "1000"}}
         ),
         "channels",
-        [this, acc](const json::Value &arr) {
+        [this, acc](const json::Value &arr, const readstate::DispatchContext &ctx) {
             for (const json::Value c : arr) {
                 model::Conversation m = mapjson::toConversation(c, s);
                 if (!m.id.empty())
-                    acc->push_back(std::move(m));
+                    acc->push_back(
+                        {std::move(m),
+                         mapjson::conversationReadObservation(c, readstate::Source::Roster),
+                         ctx}
+                    );
             }
         },
         [this, acc, done = std::move(done)](const std::string &err) mutable {
@@ -968,18 +1171,22 @@ void SlackBackend::Read::loadChannelDirectory() {
 // must land, or the roster would be replaced by half of itself.
 void SlackBackend::Read::loadViaWebClient(std::function<void(const std::string &)> done) {
     struct Acc {
-        std::vector<model::Conversation>         convs;
-        int                                      pending = 2;
-        std::string                              error;
-        std::function<void(const std::string &)> done;
+        std::vector<readstate::ConversationObservation> convs;
+        int                                             pending = 2;
+        std::string                                     error;
+        std::function<void(const std::string &)>        done;
     };
     auto acc  = std::make_shared<Acc>();
     acc->done = std::move(done);
-    auto add  = [this, acc](const json::Value &arr) {
+    auto add  = [this, acc](const json::Value &arr, const readstate::DispatchContext &ctx) {
         for (const json::Value c : arr)
             if (!c["is_archived"].boolean()) // userBoot has no exclude_archived
                 if (model::Conversation m = mapjson::toConversation(c, s); !m.id.empty())
-                    acc->convs.push_back(std::move(m));
+                    acc->convs.push_back(
+                        {std::move(m),
+                         mapjson::conversationReadObservation(c, readstate::Source::Roster),
+                         ctx}
+                    );
     };
     auto finish = [this, acc](const std::string &err) {
         if (!err.empty())
@@ -990,12 +1197,14 @@ void SlackBackend::Read::loadViaWebClient(std::function<void(const std::string &
             applyRoster(std::move(acc->convs));
         acc->done(acc->error);
     };
-    call(
+    callObserved(
         "client.userBoot",
         "min_channel_updated=0",
-        [this, add, finish](const json::Document &doc, const std::string &err) {
+        [this, add, finish](
+            const json::Document &doc, const std::string &err, const readstate::DispatchContext &ctx
+        ) {
             if (err.empty()) {
-                add(doc.root()["channels"]);
+                add(doc.root()["channels"], ctx);
                 bootNames(doc.root());
             } else {
                 LOG_WARN("slack", "client.userBoot: %s", err.c_str());
@@ -1003,7 +1212,7 @@ void SlackBackend::Read::loadViaWebClient(std::function<void(const std::string &
             finish(err);
         }
     );
-    paginate(
+    paginateObserved(
         "im.list",
         "get_latest=true&get_read_state=true&limit=1000",
         "ims",
@@ -1099,24 +1308,69 @@ void SlackBackend::Read::applyNames() {
 // A roster reload: what the API cannot
 // tell (local badges, mute, notify level, cursors, members, local name)
 // survives a reload.
-void SlackBackend::Read::applyRoster(std::vector<model::Conversation> convs) {
+void SlackBackend::Read::applyRoster(std::vector<readstate::ConversationObservation> convs) {
     // The roster's own numbers are the activity source once client.counts is
     // unavailable (OAuth, or given up on) — taken before the local merge.
-    std::vector<mapjson::Counts> serverActivity;
-    if (countsDisabled)
-        for (const model::Conversation &c : convs)
-            serverActivity.push_back({c.id, c.latest, c.lastRead, c.unread, c.mentions});
-
-    std::unordered_set<std::string> listed;
-    for (model::Conversation &fresh : convs) {
-        listed.insert(fresh.id);
-        if (const ConvRef r = s.findConversation(fresh.id); r != kNoConv) {
-            carryLocal(fresh, s.conversation(r));
-        } else if (starsPrimed && serverStars.count(fresh.id)) {
-            fresh.starred = true; // stars.list answered before the roster did
+    std::vector<mapjson::Counts>            serverActivity;
+    std::vector<readstate::DispatchContext> activityContexts;
+    if (countsDisabled) {
+        serverActivity.reserve(convs.size());
+        activityContexts.reserve(convs.size());
+        for (const auto &entry : convs) {
+            mapjson::Counts mc;
+            mc.id       = entry.info.id;
+            mc.latest   = entry.info.latest;
+            mc.lastRead = entry.info.lastRead;
+            mc.unread   = entry.info.unread;
+            mc.mentions = entry.info.mentions;
+            mc.read     = entry.read;
+            serverActivity.push_back(std::move(mc));
+            activityContexts.push_back(entry.context);
         }
     }
-    s.addConversations(std::move(convs)); // a cold start: one Roster emit, not one per row
+
+    std::unordered_set<std::string>                  listed;
+    std::vector<model::Conversation>                 added;
+    std::vector<readstate::ConversationObservation>  existing;
+    for (auto &entry : convs) {
+        listed.insert(entry.info.id);
+        if (s.findConversation(entry.info.id) != kNoConv) {
+            existing.push_back(std::move(entry));
+        } else {
+            if (starsPrimed && serverStars.count(entry.info.id))
+                entry.info.starred = true; // stars.list answered before the roster did
+            added.push_back(std::move(entry.info));
+        }
+    }
+    // Batch only newly added entries to preserve cold-start roster efficiency.
+    if (!added.empty())
+        s.addConversations(std::move(added));
+    // Existing entries: prepare/revalidate/commit each immediately before its Store merge,
+    // so synchronous observers cannot see intermediate state or have later entries overwritten.
+    for (auto &entry : existing) {
+        const ConvRef r = s.findConversation(entry.info.id);
+        if (r == kNoConv)
+            continue;
+        model::Conversation           fresh = std::move(entry.info);
+        const readstate::ReadDecision decision =
+            carryLocal(fresh, s.conversation(r), &entry.read, &entry.context);
+        if (!b.commitReadDecision(r, decision, entry.context)) {
+            const model::Conversation &cur = s.conversation(r);
+            b.traceReadObservation(
+                r, entry.read, entry.context, cur.lastRead, cur.unread, cur.mentions, "reject"
+            );
+            fresh.lastRead                 = cur.lastRead;
+            fresh.latest                   = std::max(fresh.latest, cur.latest);
+            fresh.unread                   = cur.unread;
+            fresh.mentions                 = cur.mentions;
+        } else {
+            const model::Conversation &cur = s.conversation(r);
+            b.traceReadObservation(
+                r, entry.read, entry.context, cur.lastRead, cur.unread, cur.mentions, decision.reason
+            );
+        }
+        s.addConversation(std::move(fresh));
+    }
     // The list is replaced: what is no longer listed (left, archived) is
     // no longer a member conversation.
     for (ConvRef r = 0; r < s.conversationCount(); ++r)
@@ -1125,18 +1379,52 @@ void SlackBackend::Read::applyRoster(std::vector<model::Conversation> convs) {
     convsLoaded = true;
     reconcileDead();
     if (!serverActivity.empty())
-        applyActivity(serverActivity, false);
+        applyActivity(serverActivity, false, {}, &activityContexts);
     fixGroupMembers();
     fetchMissingDmUsers();
     enrichDmActivity();
 }
 
-void SlackBackend::Read::carryLocal(
-    model::Conversation &fresh, const model::Conversation &old
+readstate::ReadDecision SlackBackend::Read::carryLocal(
+    model::Conversation              &fresh,
+    const model::Conversation        &old,
+    const readstate::Observation     *obs,
+    const readstate::DispatchContext *context
 ) const {
-    fresh.unread   = std::max(fresh.unread, old.unread);
-    fresh.mentions = std::max(fresh.mentions, old.mentions);
-    fresh.starred  = fresh.starred || old.starred; // stars.list decides
+    readstate::ReadDecision decision{
+        old.lastRead, old.latest, old.unread, old.mentions, true, false, false, false, "preserve", {}
+    };
+    if (!obs || !context) {
+        fresh.lastRead = old.lastRead;
+        fresh.unread   = old.unread;
+        fresh.mentions = old.mentions;
+        fresh.latest   = std::max(fresh.latest, old.latest);
+    } else {
+        const ConvRef       r = s.findConversation(old.id);
+        model::Conversation candidate;
+        candidate.id       = old.id;
+        candidate.kind     = fresh.kind;
+        candidate.member   = fresh.member;
+        candidate.muted    = fresh.muted || old.muted;
+        candidate.notify   = fresh.notify == model::NotifyLevel::Default ? old.notify : fresh.notify;
+        candidate.lastRead = old.lastRead;
+        candidate.latest   = old.latest;
+        candidate.unread   = old.unread;
+        candidate.mentions = old.mentions;
+        decision           = b.prepareReadObservation(r, candidate, *obs, *context);
+        if (decision.accept) {
+            fresh.lastRead = decision.lastRead;
+            fresh.latest   = decision.latest;
+            fresh.unread   = decision.unread;
+            fresh.mentions = decision.mentions;
+        } else {
+            fresh.lastRead = old.lastRead;
+            fresh.latest   = std::max(fresh.latest, old.latest);
+            fresh.unread   = old.unread;
+            fresh.mentions = old.mentions;
+        }
+    }
+    fresh.starred = fresh.starred || old.starred; // stars.list decides
     if (fresh.notify == model::NotifyLevel::Default)
         fresh.notify = old.notify; // no read API for the per-channel level
     fresh.muted = fresh.muted || old.muted;
@@ -1144,8 +1432,6 @@ void SlackBackend::Read::carryLocal(
         fresh.localName = old.localName;
     if (fresh.members.empty())
         fresh.members = old.members;
-    fresh.lastRead = std::max(fresh.lastRead, old.lastRead);
-    fresh.latest   = std::max(fresh.latest, old.latest);
     if (fresh.canvasTitle.empty()) { // conversations.list omits properties
         fresh.canvasTitle = old.canvasTitle;
         fresh.canvasId    = old.canvasId;
@@ -1159,6 +1445,7 @@ void SlackBackend::Read::carryLocal(
         fresh.huddleLink         = old.huddleLink;
         fresh.huddleParticipants = old.huddleParticipants;
     }
+    return decision;
 }
 
 // conversations.list leaves a group DM's members out; they are read
@@ -1214,21 +1501,15 @@ void SlackBackend::Read::enrichDmActivity() {
     const std::vector<std::string> ids       = b.directConversationIds();
     auto                           remaining = std::make_shared<size_t>(ids.size());
     for (const std::string &id : ids)
-        b.sweepInfo(id, [this, id, remaining](model::Conversation *info) {
+        b.sweepInfo(id, [this, id, remaining](const readstate::ConversationObservation *obs) {
             if (--*remaining == 0) { // every call settled: the sweep is done
                 sweepAt = base::nowSecs();
                 extrasChanged();
             }
             const ConvRef r = s.findConversation(id);
-            if (!info || r == kNoConv)
+            if (!obs || r == kNoConv)
                 return;
-            const model::Conversation &c = s.conversation(r);
-            if (info->lastRead <= c.lastRead && info->latest <= c.latest)
-                return;
-            s.updateConversation(r, [&](model::Conversation &x) {
-                x.lastRead = std::max(x.lastRead, info->lastRead);
-                x.latest   = std::max(x.latest, info->latest);
-            });
+            b.applyReadObservation(r, obs->read, obs->context);
         });
 }
 
@@ -1250,22 +1531,32 @@ std::vector<std::string> SlackBackend::directConversationIds() const {
 }
 
 // One conversations.info of a sweep, on the paced lane: channel_not_found
-// marks it dead; `done` gets the mapped channel, or null on any failure.
+// marks it dead; `done` gets the mapped observation, or null on any failure.
 void SlackBackend::sweepInfo(
-    const std::string &id, std::function<void(model::Conversation *info)> done
+    const std::string                                                  &id,
+    std::function<void(const readstate::ConversationObservation *info)> done
 ) {
-    _read->call(
+    _read->callObserved(
         "conversations.info",
         net::formEncode({{"channel", id}}),
-        [this, id, done = std::move(done)](const json::Document &doc, const std::string &err) {
+        [this, id, done = std::move(done)](
+            const json::Document             &doc,
+            const std::string                &err,
+            const readstate::DispatchContext &ctx
+        ) {
             if (err == "channel_not_found")
                 markDead(id);
             if (!err.empty()) {
                 done(nullptr);
                 return;
             }
-            model::Conversation info = mapjson::toConversation(doc.root()["channel"], _store);
-            done(&info);
+            const json::Value                  ch = doc.root()["channel"];
+            readstate::ConversationObservation obs{
+                mapjson::toConversation(ch, _store),
+                mapjson::conversationReadObservation(ch, readstate::Source::ConversationInfo),
+                ctx
+            };
+            done(&obs);
         },
         Read::Lane::Background
     );
@@ -2058,6 +2349,13 @@ bool SlackBackend::threadFollowed(ConvRef c, Ts root) const {
     return r && _store.me != kNoUser && r->user == _store.me;
 }
 
+Ts SlackBackend::threadReadFloor(ConvRef c, Ts root) const {
+    if (!root)
+        return 0;
+    const auto it = _read->threadReadFloor.find(threadKey(c, root));
+    return it == _read->threadReadFloor.end() ? 0 : it->second;
+}
+
 void SlackBackend::resolveUser(UserRef u) {
     _read->fetchUserIfNeeded(u);
 }
@@ -2155,7 +2453,8 @@ void SlackBackend::loadHistory(ConvRef conv, Ts before, Done done) {
                 });
             if (done)
                 done(true, {});
-        }
+        },
+        Read::Lane::Urgent
     );
 }
 
@@ -2176,7 +2475,8 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
     struct Acc {
         std::vector<model::Message> replies;
         model::Message              rootMsg;
-        bool                        haveRoot = false;
+        bool                        haveRoot     = false;
+        Ts                          rootLastRead = 0;
         std::vector<char>           parentIsMe; // per reply
     };
     auto acc = std::make_shared<Acc>();
@@ -2190,8 +2490,9 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
             for (const json::Value v : arr) {
                 model::Message m = mapjson::toMessage(v, s);
                 if (m.ts == root) {
-                    acc->rootMsg  = std::move(m);
-                    acc->haveRoot = true;
+                    acc->rootMsg      = std::move(m);
+                    acc->haveRoot     = true;
+                    acc->rootLastRead = std::max(acc->rootLastRead, model::parseTs(v["last_read"].str()));
                 } else if (m.ts) {
                     m.threadTs = root;
                     if (const model::Message *old = s.findMessage(c, m.ts))
@@ -2213,14 +2514,23 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
                     done(false, "channel_not_found");
                 return;
             }
-            // The root stays in the channel list: refresh its thread fields.
-            if (acc->haveRoot)
-                s.updateMessage(c, root, [&](model::Message &r) {
-                    r.replyCount  = acc->rootMsg.replyCount;
-                    r.latestReply = acc->rootMsg.latestReply;
-                    r.replyUsers  = acc->rootMsg.replyUsers;
-                    r.threadTs    = root;
-                });
+            if (acc->rootLastRead > 0)
+                threadRead(c, root, acc->rootLastRead);
+            if (acc->haveRoot) {
+                if (s.indexOf(c, root) != SIZE_MAX) {
+                    s.updateMessage(c, root, [&](model::Message &r) {
+                        r.replyCount  = acc->rootMsg.replyCount;
+                        r.latestReply = acc->rootMsg.latestReply;
+                        r.replyUsers  = acc->rootMsg.replyUsers;
+                        r.threadTs    = root;
+                    });
+                } else {
+                    // The parent can predate loaded history.
+                    if (usersLoaded)
+                        fetchUserIfNeeded(acc->rootMsg.user);
+                    s.setThreadRoot(c, root, std::move(acc->rootMsg));
+                }
+            }
             resolveAuthors(acc->replies);
             const std::vector<model::Message> *have = s.replies(c, root);
             // Every page was read, so the set is complete: a reply we hold
@@ -2249,7 +2559,8 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
             if (done)
                 done(true, {});
         },
-        kMaxThreadPages
+        kMaxThreadPages,
+        live ? Lane::Normal : Lane::Urgent // !live: the user opened it
     );
 }
 
@@ -2478,13 +2789,18 @@ void SlackBackend::Read::tick() {
         loadConversations([](const std::string &) {});
     }
     pruneThreadState();
-    // (0b) One request reports every conversation's activity.
-    if (!push && !countsDisabled && t - lastCounts >= kCountsPollGapMs) {
+    // A session workspace's RTM link up: events deliver, polls are a safety net.
+    const bool live = push && session;
+    // (0b) One request reports every conversation's activity. Live, still
+    // (slowly): the Activity badge and Threads lean on it. Not app keys'.
+    if ((!push || live) && !countsDisabled &&
+        t - lastCounts >= (live ? kLiveOpenPollGapMs : kCountsPollGapMs)) {
         lastCounts = t;
         pollUnreadCounts();
     }
     // (0c) Thread replies move no channel's `latest`: only the feed sees them.
-    if (!push && session && !threadsUnavailable && t - lastThreads >= kThreadsPollGapMs) {
+    if (session && !threadsUnavailable &&
+        t - lastThreads >= (live ? kLiveOpenPollGapMs : kThreadsPollGapMs)) {
         lastThreads = t;
         pollThreadReplies();
     }
@@ -2492,8 +2808,11 @@ void SlackBackend::Read::tick() {
     if (!watches.empty())
         pollWatches();
     // (2) The open chat; hidden, client.counts brings it forward when it
-    // moves (applyActivity).
-    const int64_t fgGap = !session ? 60'000 : visible ? 5'000 : kHiddenOpenPollGapMs;
+    // moves (applyActivity). Live, events bring it.
+    const int64_t fgGap = !session  ? 60'000
+                          : live    ? kLiveOpenPollGapMs
+                          : visible ? 5'000
+                                    : kHiddenOpenPollGapMs;
     if (openConv != kNoConv && t - lastFg >= fgGap) {
         lastFg = t;
         pollConversation(openConv, true);
@@ -2529,7 +2848,7 @@ void SlackBackend::Read::tick() {
         refreshSelfPresence();
     }
     // Background rotation over the other member conversations.
-    if (t - lastBg >= kBackgroundPollGapMs) {
+    if (t - lastBg >= (live ? kLiveBackgroundPollGapMs : kBackgroundPollGapMs)) {
         lastBg = t;
         if (const ConvRef bg = nextBackgroundTarget(); bg != kNoConv)
             pollConversation(bg, false);
@@ -2555,43 +2874,52 @@ ConvRef SlackBackend::Read::nextBackgroundTarget() {
 void SlackBackend::Read::pollUnreadCounts() {
     if (countsDisabled || countsUnavailable)
         return;
-    call("client.counts", {}, [this](const json::Document &doc, const std::string &err) {
-        if (err.empty()) {
-            countsFailures = 0;
-            applyActivity(mapjson::toCounts(doc.root()), true);
-            // The Activity entry: the feed's unread items (activity_v2).
-            if (session)
-                s.setUnreadActivity(mapjson::activityUnread(doc.root()));
-            // A followed thread has unread replies: maybe a watched one.
-            const bool unread = doc.root()["threads"]["has_unreads"].boolean();
-            if (unread && !threadsUnread)
-                for (Watch &w : watches)
-                    if (w.due)
-                        w.due = std::min(w.due, now());
-            threadsUnread = unread;
-            return;
+    callObserved(
+        "client.counts",
+        {},
+        [this](
+            const json::Document &doc, const std::string &err, const readstate::DispatchContext &ctx
+        ) {
+            if (err.empty()) {
+                countsFailures = 0;
+                applyActivity(mapjson::toCounts(doc.root()), true, ctx);
+                // The Activity entry: the feed's unread items (activity_v2).
+                if (session)
+                    s.setUnreadActivity(mapjson::activityUnread(doc.root()));
+                // A followed thread has unread replies: maybe a watched one.
+                const bool unread = doc.root()["threads"]["has_unreads"].boolean();
+                if (unread && !threadsUnread)
+                    for (Watch &w : watches)
+                        if (w.due)
+                            w.due = std::min(w.due, now());
+                threadsUnread = unread;
+                return;
+            }
+            if (isMethodUnavailable(err))
+                countsUnavailable = true;
+            // A blip must not cost the mechanism; a few failures in a row do.
+            if (countsUnavailable || ++countsFailures >= kCountsFailureLimit) {
+                LOG_WARN(
+                    "slack",
+                    "client.counts unavailable (%s): falling back to the roster diff",
+                    err.c_str()
+                );
+                countsDisabled = true;
+                activity.clear();
+                activityPrimed = false;
+            }
         }
-        if (isMethodUnavailable(err))
-            countsUnavailable = true;
-        // A blip must not cost the mechanism; a few failures in a row do.
-        if (countsUnavailable || ++countsFailures >= kCountsFailureLimit) {
-            LOG_WARN(
-                "slack",
-                "client.counts unavailable (%s): falling back to the roster diff",
-                err.c_str()
-            );
-            countsDisabled = true;
-            activity.clear();
-            activityPrimed = false;
-        }
-    });
+    );
 }
 
 // An activity snapshot: fold the cursors in (upward only), seed the
 // badges of conversations seen for the first time, and poll the ones that
 // moved since the previous snapshot.
 void SlackBackend::Read::applyActivity(
-    const std::vector<mapjson::Counts> &snapshot, bool fromCounts
+    const std::vector<mapjson::Counts>            &snapshot,
+    bool                                           fromCounts,
+    const readstate::DispatchContext              &context,
+    const std::vector<readstate::DispatchContext> *perEntryContexts
 ) {
     if (snapshot.empty())
         return;
@@ -2624,33 +2952,18 @@ void SlackBackend::Read::applyActivity(
         mapjson::Counts prev, now;
     };
     std::vector<Moved> moved;
-    for (const mapjson::Counts &c : snapshot) {
-        const auto    it        = activity.find(c.id);
-        const bool    firstSeen = priming || it == activity.end();
-        const ConvRef r         = s.findConversation(c.id);
+    for (size_t i = 0; i < snapshot.size(); ++i) {
+        const mapjson::Counts            &c         = snapshot[i];
+        const auto                        it        = activity.find(c.id);
+        const bool                        firstSeen = priming || it == activity.end();
+        const ConvRef                     r         = s.findConversation(c.id);
+        const readstate::DispatchContext &entryCtx =
+            perEntryContexts && i < perEntryContexts->size() ? (*perEntryContexts)[i] : context;
         if (r != kNoConv) {
-            const model::Conversation &x      = s.conversation(r);
-            uint32_t                   unread = x.unread, mentions = x.mentions;
-            if (firstSeen && x.member && r != openConv) {
-                // Every DM unread is a red-badge "mention"; a muted
-                // conversation badges only explicit mentions.
-                const bool     muted = x.muted || x.notify == model::NotifyLevel::Nothing;
-                const uint32_t m     = x.isDirect() ? std::max(c.unread, c.mentions) : c.mentions;
-                unread               = std::max(unread, muted ? m : std::max(c.unread, m));
-                mentions             = std::max(mentions, m);
-            }
-            // Read up on the server (another client; or a badge cached from
-            // before) with nothing newer here: no badge either.
-            if (fromCounts && c.unread == 0 && c.lastRead >= c.latest && x.latest <= c.latest)
-                unread = mentions = 0;
-            if (c.latest > x.latest || c.lastRead > x.lastRead || unread != x.unread ||
-                mentions != x.mentions)
-                s.updateConversation(r, [&](model::Conversation &y) {
-                    y.latest   = std::max(y.latest, c.latest);
-                    y.lastRead = std::max(y.lastRead, c.lastRead);
-                    y.unread   = unread;
-                    y.mentions = mentions;
-                });
+            const model::Conversation &x = s.conversation(r);
+            if ((x.member && r != openConv) || c.read.hasUnreads == false ||
+                c.read.display.unread.value == 0)
+                b.applyReadObservation(r, c.read, entryCtx);
         }
         if (firstSeen) {
             activity[c.id] = c;
@@ -2739,15 +3052,19 @@ void SlackBackend::Read::pollConversation(ConvRef c, bool foreground, Ts hint) {
             if (priming && !foreground)
                 return;
             resolveAuthors(page);
-            bool missed = false;
+            // A message under kMissGraceUs old may simply have beaten its
+            // event here: delivered, not missed.
+            const Ts recent = base::nowMicros() - kMissGraceUs;
+            bool     missed = false;
             if (!priming)
                 for (const model::Message &m : page)
                     if (m.ts > lastKnown)
-                        missed = inject(c, m.clone(), false) || missed;
+                        missed = (inject(c, m.clone(), false) && m.ts < recent) || missed;
             // The socket should have pushed that: it is compromised and
             // re-established (throttled). On a poll-only workspace
-            // this poll IS the delivery, not a miss.
-            if (missed && b.hasRealtimePush())
+            // this poll IS the delivery, not a miss. A session workspace's
+            // background sweep never reconnects (an rtm.connect storm).
+            if (missed && b.hasRealtimePush() && (foreground || !session))
                 b.realtimeMissed();
             if (!foreground || page.empty())
                 return;
@@ -2846,6 +3163,10 @@ bool SlackBackend::Read::feedThread(
     // The Threads entry: the feed's own
     // read cursor or mine, whichever is further; the first page
     // after a start restores it.
+    if (lastRead > 0) {
+        threadReadFloor[key] = std::max(threadReadFloor[key], lastRead);
+        b.retireThreadReadEvidence(c, root, threadReadFloor[key]);
+    }
     const Ts floor = std::max(lastRead, threadReadFloor[key]);
     if (newest > floor && !s.threadMuted(c, root))
         unreadThreads[key] = newest;
@@ -2989,6 +3310,7 @@ void SlackBackend::Read::threadRead(ConvRef c, Ts root, Ts upTo) {
     f                     = std::max(f, upTo);
     Ts &base              = threadBaseline[key];
     base                  = std::max(base, upTo);
+    b.retireThreadReadEvidence(c, root, upTo);
     if (const auto it = unreadThreads.find(key); it != unreadThreads.end() && it->second <= upTo)
         unreadThreads.erase(it);
     publishUnreadThreads();
@@ -3464,6 +3786,28 @@ bool SlackBackend::Read::inject(ConvRef c, model::Message m, bool parentIsMe) {
     const Ts                   lastRead = cv.lastRead;
     bool                       counted  = !own && cv.member && ts > lastRead;
     const bool                 isDm = cv.isDirect(), muted = cv.muted;
+    const bool                 threadMuted = root && s.threadMuted(c, root);
+    const bool                 isFollowed  = !threadMuted && root && (parentIsMe || followed.count(key));
+    const bool                 isThreadReply = root > 0 && root != ts;
+    const bool                 isBroadcast   = isThreadReply && m.subtype() == "thread_broadcast";
+    const bool                 isOrdinaryThreadReply = isThreadReply && !isBroadcast;
+
+    uint32_t du = 0, dm = 0;
+    if (counted && !isOrdinaryThreadReply) {
+        if (!muted) {
+            du = 1;
+            dm = isDm || mention || isFollowed;
+        } else if (!isDm && (mention || isFollowed)) {
+            du = dm = 1;
+        }
+    }
+    if (du > 0 || dm > 0)
+        b.recordUnreadArrival(
+            c, ts, du, dm, readstate::Scope::MainConversation, isBroadcast ? root : 0
+        );
+    else if (isOrdinaryThreadReply && !own && cv.member && !threadMuted &&
+             (parentIsMe || followed.count(key) || mention) && ts > threadReadFloor[key])
+        b.recordUnreadArrival(c, ts, 1, mention ? 1 : 0, readstate::Scope::Thread, root);
 
     if (root && !s.replies(c, root)) {
         // The thread isn't loaded: count the reply on its root only (the
@@ -3475,38 +3819,30 @@ bool SlackBackend::Read::inject(ConvRef c, model::Message m, bool parentIsMe) {
                 std::find(r.replyUsers.begin(), r.replyUsers.end(), author) == r.replyUsers.end())
                 r.replyUsers.push_back(author);
         });
-        // Still news: what notifies.
-        s.announceReply(c, m);
+        // Still news: what notifies (unless already covered by thread floor).
+        if (!isOrdinaryThreadReply || ts > threadReadFloor[key])
+            s.announceReply(c, m);
     } else {
         s.addMessage(c, std::move(m));
         // The open, focused chat marks it read as it
         // lands (the shell's observer, inside addMessage). The Store has
         // recounted; count on top of that, and not this message.
         if (const model::Conversation &x = s.conversation(c); x.lastRead != lastRead) {
+            b.retireReadEvidence(x.id, x.lastRead);
             unread0   = x.unread;
             mentions0 = x.mentions;
             counted   = counted && ts > x.lastRead;
+            if (!counted) {
+                du = 0;
+                dm = 0;
+            }
         }
     }
 
     // A reply in a thread I follow, or one that
     // mentions me, makes the Threads entry unread.
-    if (!own && root && !s.threadMuted(c, root) && (parentIsMe || followed.count(key) || mention))
+    if (!own && root && !threadMuted && (parentIsMe || followed.count(key) || mention))
         noteUnreadThreadReply(c, root, ts);
-
-    uint32_t du = 0, dm = 0;
-    if (counted) {
-        const bool threadMuted = root && s.threadMuted(c, root);
-        const bool isFollowed  = !threadMuted && root && (parentIsMe || followed.count(key));
-        if (root && !mention && !isFollowed && (threadMuted || !isDm)) {
-            // lives in the thread, not the channel
-        } else if (!muted) {
-            du = 1;
-            dm = isDm || mention || isFollowed;
-        } else if (!isDm && (mention || isFollowed)) {
-            du = dm = 1;
-        }
-    }
     const model::Conversation &now = s.conversation(c);
     if (now.unread != unread0 + du || now.mentions != mentions0 + dm || now.latest < ts)
         s.updateConversation(c, [&](model::Conversation &x) {
@@ -3605,10 +3941,913 @@ void SlackBackend::Read::checkThreadTip(ConvRef c, Ts root) {
     );
 }
 
-ConvRef SlackBackend::mergeConversation(model::Conversation fresh) {
-    if (const ConvRef r = _store.findConversation(fresh.id); r != kNoConv)
-        _read->carryLocal(fresh, _store.conversation(r));
+ConvRef SlackBackend::mergeConversation(
+    model::Conversation               fresh,
+    const readstate::Observation     *obs,
+    const readstate::DispatchContext *context
+) {
+    if (const ConvRef r = _store.findConversation(fresh.id); r != kNoConv) {
+        const auto decision = _read->carryLocal(fresh, _store.conversation(r), obs, context);
+        if (obs && context && !commitReadDecision(r, decision, *context)) {
+            const model::Conversation &cur = _store.conversation(r);
+            fresh.lastRead                 = cur.lastRead;
+            fresh.latest                   = std::max(fresh.latest, cur.latest);
+            fresh.unread                   = cur.unread;
+            fresh.mentions                 = cur.mentions;
+        }
+    }
     return _store.addConversation(std::move(fresh));
+}
+
+uint64_t SlackBackend::noteLocalMark(const std::string &channel, Ts desired) {
+    if (channel.empty())
+        return 0;
+    ReadIntent &in  = _readIntent[channel];
+    ++in.gen;
+    in.epoch        = ++_readEpoch;
+    in.desired      = desired;
+    in.pending      = true;
+    in.awaitingEcho = true;
+    return in.gen;
+}
+
+void SlackBackend::onMarkQueueDrained(const std::string &channel, uint64_t gen, bool ok) {
+    const auto it = _readIntent.find(channel);
+    if (it == _readIntent.end() || it->second.gen != gen)
+        return;
+    it->second.pending = false;
+    if (!ok)
+        it->second.awaitingEcho = false;
+}
+
+bool SlackBackend::snapshotAllowed(const std::string &channel, uint64_t dispatchEpoch) const {
+    const auto it = _readIntent.find(channel);
+    if (it == _readIntent.end())
+        return true;
+    return !it->second.pending && dispatchEpoch >= it->second.epoch;
+}
+
+uint64_t SlackBackend::readDispatchEpoch() const {
+    return _read ? _read->lastDispatchEpoch : 0;
+}
+
+readstate::DispatchContext SlackBackend::captureReadDispatch() {
+    return {++_nextDispatchId, _readEpoch, _arrivalEpoch, _observationEpoch};
+}
+
+void SlackBackend::recordUnreadArrival(
+    ConvRef c, Ts ts, uint32_t unread, uint32_t mentions, readstate::Scope scope, Ts threadRoot
+) {
+    if (c >= _store.conversationCount() || ts <= 0 || (unread == 0 && mentions == 0))
+        return;
+    const std::string &channel = _store.conversation(c).id;
+    if (channel.empty())
+        return;
+    ReadIntent &in = _readIntent[channel];
+    for (const readstate::Arrival &a : in.arrivals)
+        if (a.ts == ts && a.scope == scope && a.threadRoot == threadRoot)
+            return; // duplicate delivery counts once
+    const uint64_t seq = ++_arrivalEpoch;
+    static constexpr size_t kMaxArrivalsPerConv = 256;
+    if (in.arrivals.size() >= kMaxArrivalsPerConv || in.invalidatedEpoch > 0) {
+        in.invalidatedEpoch = seq;
+        queueReadReconcile(channel);
+        return;
+    }
+    in.arrivals.push_back({ts, seq, unread, mentions, scope, threadRoot});
+}
+
+void SlackBackend::retireReadEvidence(const std::string &channel, Ts through) {
+    if (channel.empty() || through <= 0)
+        return;
+    const auto it = _readIntent.find(channel);
+    if (it == _readIntent.end())
+        return;
+    auto &arrivals = it->second.arrivals;
+    arrivals.erase(
+        std::remove_if(
+            arrivals.begin(),
+            arrivals.end(),
+            [through](const readstate::Arrival &a) {
+                return a.scope == readstate::Scope::MainConversation && a.ts <= through;
+            }
+        ),
+        arrivals.end()
+    );
+}
+
+void SlackBackend::retireThreadReadEvidence(ConvRef c, Ts root, Ts through) {
+    if (c >= _store.conversationCount() || !root || through <= 0)
+        return;
+    const std::string &channel = _store.conversation(c).id;
+    if (channel.empty())
+        return;
+    const auto it = _readIntent.find(channel);
+    if (it == _readIntent.end())
+        return;
+    auto &arrivals = it->second.arrivals;
+    arrivals.erase(
+        std::remove_if(
+            arrivals.begin(),
+            arrivals.end(),
+            [root, through](const readstate::Arrival &a) {
+                return a.scope == readstate::Scope::Thread && a.threadRoot == root &&
+                       a.ts <= through;
+            }
+        ),
+        arrivals.end()
+    );
+}
+
+// Invariant: prepareReadObservation never mutates or emits; commitReadDecision
+// revalidates freshness and advances bookkeeping before any Store publication.
+readstate::ReadDecision SlackBackend::prepareReadObservation(
+    ConvRef                           c,
+    const model::Conversation        &candidate,
+    const readstate::Observation     &obs,
+    const readstate::DispatchContext &context,
+    bool                              allowBackwardCursor
+) const {
+    readstate::ReadDecision out{
+        candidate.lastRead,
+        candidate.latest,
+        candidate.unread,
+        candidate.mentions,
+        false,
+        false,
+        false,
+        false,
+        "",
+        {}
+    };
+    if (c >= _store.conversationCount()) {
+        out.reason = "invalid-conv";
+        return out;
+    }
+    const ReadIntent *in = nullptr;
+    if (const auto it = _readIntent.find(candidate.id); it != _readIntent.end())
+        in = &it->second;
+
+    if (in) {
+        if (in->pending || context.readEpoch < in->epoch) {
+            out.reason = "stale-intent";
+            return out;
+        }
+        if (context.dispatchId < in->acceptedDispatchId ||
+            (context.dispatchId == 0 && context.observationEpoch < in->acceptedObsEpoch)) {
+            out.refresh = false;
+            out.reason  = "superseded-observation";
+            return out;
+        }
+        if (in->invalidatedEpoch > 0) {
+            const bool newerArrival = std::any_of(
+                in->arrivals.begin(),
+                in->arrivals.end(),
+                [&](const readstate::Arrival &a) { return a.sequence > context.arrivalEpoch; }
+            );
+            if (context.arrivalEpoch < in->invalidatedEpoch || newerArrival) {
+                out.refresh = true;
+                out.reason  = "evidence-overflow";
+                return out;
+            }
+        }
+    }
+
+    const Ts newLastRead = allowBackwardCursor && obs.lastRead
+                               ? *obs.lastRead
+                               : std::max(candidate.lastRead, obs.lastRead.value_or(0));
+    const Ts newLatest   = std::max(candidate.latest, obs.latest.value_or(0));
+
+    const bool mainScope    = obs.coverage.scope == readstate::Scope::MainConversation;
+    const bool seedFromInfo = !mainScope && obs.source == readstate::Source::ConversationInfo &&
+                              !obs.hasThreadLatest && (!in || in->acceptedObsEpoch == 0);
+    const bool allowCounts  = mainScope || seedFromInfo;
+
+    std::optional<uint32_t> exactUnread;
+    std::optional<uint32_t> lowerBoundUnread;
+    if (allowCounts) {
+        if (obs.display.unread.value.has_value() && obs.display.unread.exact) {
+            exactUnread = *obs.display.unread.value;
+        } else if (
+            obs.source != readstate::Source::Reconcile &&
+            obs.source != readstate::Source::Marked &&
+            obs.source != readstate::Source::Counts &&
+            obs.raw.unread.value.has_value() && obs.raw.unread.exact
+        ) {
+            exactUnread = *obs.raw.unread.value;
+        }
+        if (!exactUnread.has_value() && obs.hasUnreads.has_value()) {
+            if (!*obs.hasUnreads)
+                exactUnread = 0;
+            else
+                lowerBoundUnread = 1;
+        }
+        if (obs.source == readstate::Source::Counts && !exactUnread.has_value() &&
+            obs.raw.unread.value.has_value() && *obs.raw.unread.value > 0) {
+            lowerBoundUnread = std::max(lowerBoundUnread.value_or(0), *obs.raw.unread.value);
+        }
+    }
+
+    std::optional<uint32_t> exactMentions;
+    if (allowCounts) {
+        if (obs.display.mentions.value.has_value() && obs.display.mentions.exact) {
+            exactMentions = *obs.display.mentions.value;
+        } else if (
+            obs.source != readstate::Source::Reconcile &&
+            obs.source != readstate::Source::Marked &&
+            obs.raw.mentions.value.has_value() && obs.raw.mentions.exact
+        ) {
+            exactMentions = *obs.raw.mentions.value;
+        }
+    }
+
+    const std::optional<Ts> obsThrough = obs.coverage.through ? obs.coverage.through : obs.latest;
+
+    uint32_t disjointUnread = 0, overlapUnread = 0;
+    uint32_t disjointMentions = 0, overlapMentions = 0;
+    if (in) {
+        for (const readstate::Arrival &a : in->arrivals) {
+            if (a.scope != readstate::Scope::MainConversation)
+                continue;
+            if (a.ts <= newLastRead) {
+                out.absorbedSequences.push_back(a.sequence);
+                continue;
+            }
+            const bool postDispatch    = a.sequence > context.arrivalEpoch;
+            const bool afterObsThrough = !obsThrough.has_value() || a.ts > *obsThrough;
+            if (afterObsThrough) {
+                disjointUnread += a.unread;
+                disjointMentions += a.mentions;
+            } else if (postDispatch) {
+                overlapUnread += a.unread;
+                overlapMentions += a.mentions;
+            } else if (mainScope && obs.coverage.complete) {
+                const bool unreadCovered   = a.unread == 0 || exactUnread.has_value();
+                const bool mentionsCovered = a.mentions == 0 || exactMentions.has_value() ||
+                                             (exactUnread.has_value() &&
+                                              (*exactUnread == 0 || candidate.isDirect()));
+                if (unreadCovered && mentionsCovered)
+                    out.absorbedSequences.push_back(a.sequence);
+            }
+        }
+    }
+
+    uint32_t newUnread   = candidate.unread;
+    uint32_t newMentions = candidate.mentions;
+    bool     needsRefresh = false;
+
+    if (newLatest <= newLastRead && disjointUnread == 0 && overlapUnread == 0 &&
+        disjointMentions == 0 && overlapMentions == 0) {
+        newUnread   = 0;
+        newMentions = 0;
+    } else {
+        if (exactUnread.has_value()) {
+            if (*exactUnread == 0) {
+                newUnread = disjointUnread + overlapUnread;
+                if (overlapUnread > 0)
+                    needsRefresh = true;
+            } else {
+                newUnread = std::max(*exactUnread, overlapUnread) + disjointUnread;
+                if (overlapUnread > 0)
+                    needsRefresh = true;
+            }
+        } else if (lowerBoundUnread.has_value()) {
+            newUnread = std::max({candidate.unread, *lowerBoundUnread, disjointUnread + overlapUnread});
+        } else {
+            newUnread = std::max(candidate.unread, disjointUnread + overlapUnread);
+        }
+
+        if (exactMentions.has_value()) {
+            if (*exactMentions == 0) {
+                newMentions = disjointMentions + overlapMentions;
+                if (overlapMentions > 0)
+                    needsRefresh = true;
+            } else {
+                newMentions = std::max(*exactMentions, overlapMentions) + disjointMentions;
+                if (overlapMentions > 0)
+                    needsRefresh = true;
+            }
+        } else if (exactUnread.has_value() && *exactUnread == 0 && disjointUnread == 0 &&
+                   overlapUnread == 0) {
+            newMentions = 0;
+        } else if (candidate.isDirect() && exactUnread.has_value()) {
+            newMentions = newUnread;
+        } else if (candidate.isDirect() && obs.source == readstate::Source::Counts &&
+                   lowerBoundUnread.has_value()) {
+            newMentions = std::max(
+                {candidate.mentions, *lowerBoundUnread, disjointMentions + overlapMentions}
+            );
+        } else {
+            newMentions = std::max(candidate.mentions, disjointMentions + overlapMentions);
+        }
+
+        const bool muted = candidate.muted || candidate.notify == model::NotifyLevel::Nothing;
+        if (muted && !candidate.isDirect())
+            newUnread = newMentions;
+    }
+
+    out.lastRead          = newLastRead;
+    out.latest            = newLatest;
+    out.unread            = newUnread;
+    out.mentions          = newMentions;
+    out.accept            = true;
+    out.refresh           = needsRefresh;
+    out.clearsOverflow    = (newLatest <= newLastRead) || (mainScope && exactUnread.has_value() && !needsRefresh);
+    out.advancesMainScope = mainScope;
+    out.reason            = needsRefresh ? "accept-refresh" : "accept";
+    return out;
+}
+
+bool SlackBackend::commitReadDecision(
+    ConvRef                           c,
+    const readstate::ReadDecision    &decision,
+    const readstate::DispatchContext &context
+) {
+    if (c >= _store.conversationCount())
+        return false;
+    const std::string channel = _store.conversation(c).id;
+    if (channel.empty())
+        return false;
+
+    if (!decision.accept) {
+        if (decision.refresh)
+            queueReadReconcile(channel);
+        return false;
+    }
+
+    ReadIntent &in = _readIntent[channel];
+    if (in.pending || context.readEpoch < in.epoch)
+        return false;
+    if (context.dispatchId < in.acceptedDispatchId ||
+        (context.dispatchId == 0 && context.observationEpoch < in.acceptedObsEpoch))
+        return false;
+    if (in.invalidatedEpoch > 0) {
+        const bool newerArrival = std::any_of(
+            in.arrivals.begin(),
+            in.arrivals.end(),
+            [&](const readstate::Arrival &a) { return a.sequence > context.arrivalEpoch; }
+        );
+        if (context.arrivalEpoch < in.invalidatedEpoch || newerArrival || !decision.clearsOverflow) {
+            queueReadReconcile(channel);
+            if (context.arrivalEpoch < in.invalidatedEpoch || newerArrival)
+                return false;
+        } else {
+            in.invalidatedEpoch = 0;
+        }
+    }
+
+    if (decision.advancesMainScope) {
+        in.acceptedObsEpoch   = ++_observationEpoch;
+        in.acceptedDispatchId = context.dispatchId;
+    }
+    // Retire arrivals covered by the accepted read cursor or explicitly absorbed by this baseline.
+    in.arrivals.erase(
+        std::remove_if(
+            in.arrivals.begin(),
+            in.arrivals.end(),
+            [&](const readstate::Arrival &a) {
+                if (a.scope == readstate::Scope::MainConversation && a.ts <= decision.lastRead)
+                    return true;
+                return std::find(
+                           decision.absorbedSequences.begin(),
+                           decision.absorbedSequences.end(),
+                           a.sequence
+                       ) != decision.absorbedSequences.end();
+            }
+        ),
+        in.arrivals.end()
+    );
+    if (decision.refresh)
+        queueReadReconcile(channel);
+    return true;
+}
+
+void SlackBackend::applyReadObservation(
+    ConvRef                           c,
+    const readstate::Observation     &obs,
+    const readstate::DispatchContext &context,
+    bool                              allowBackwardCursor
+) {
+    if (c >= _store.conversationCount())
+        return;
+    const model::Conversation    &cur         = _store.conversation(c);
+    const Ts                      curLastRead = cur.lastRead, curLatest = cur.latest;
+    const uint32_t                curUnread = cur.unread, curMentions = cur.mentions;
+    const readstate::ReadDecision d =
+        prepareReadObservation(c, cur, obs, context, allowBackwardCursor);
+    if (!commitReadDecision(c, d, context)) {
+        traceReadObservation(
+            c, obs, context, curLastRead, curUnread, curMentions, d.accept ? "reject" : d.reason
+        );
+        return;
+    }
+    if (d.lastRead != curLastRead || d.latest != curLatest || d.unread != curUnread ||
+        d.mentions != curMentions) {
+        _store.updateConversation(c, [&](model::Conversation &x) {
+            x.lastRead = d.lastRead;
+            x.latest   = d.latest;
+            x.unread   = d.unread;
+            x.mentions = d.mentions;
+        });
+    }
+    traceReadObservation(
+        c, obs, context, curLastRead, curUnread, curMentions, d.reason, d.absorbedSequences.size()
+    );
+}
+
+void SlackBackend::traceReadObservation(
+    ConvRef                           c,
+    const readstate::Observation     &obs,
+    const readstate::DispatchContext &context,
+    Ts                                beforeRead,
+    uint32_t                          beforeUnread,
+    uint32_t                          beforeMentions,
+    const char                       *decision,
+    size_t                            absorbedArrivals
+) const {
+    const char *env = std::getenv("MSGA_SLACK_READ_TRACE");
+    if (!env || std::strcmp(env, "1") != 0 || c >= _store.conversationCount())
+        return;
+    static constexpr const char *kSources[] = {"info", "roster", "counts", "marked", "reconcile"};
+    static constexpr const char *kScopes[]  = {"unknown", "main", "thread"};
+    const int                    si         = int(obs.source);
+    const int                    sci        = int(obs.coverage.scope);
+    const char *src   = (si >= 0 && si < 5) ? kSources[si] : "unknown";
+    const char *scope = (sci >= 0 && sci < 3) ? kScopes[sci] : "unknown";
+    const model::Conversation &after = _store.conversation(c);
+    size_t                     retainedArrivals = 0;
+    if (const auto it = _readIntent.find(after.id); it != _readIntent.end())
+        retainedArrivals = it->second.arrivals.size();
+    auto fmtCount = [](const readstate::Count &cnt) -> std::string {
+        return cnt.value.has_value() ? std::to_string(*cnt.value) : "-";
+    };
+    const std::string rawU  = fmtCount(obs.raw.unread);
+    const std::string rawM  = fmtCount(obs.raw.mentions);
+    const std::string dispU = fmtCount(obs.display.unread);
+    const std::string dispM = fmtCount(obs.display.mentions);
+    const char       *hu    = obs.hasUnreads.has_value() ? (*obs.hasUnreads ? "1" : "0") : "-";
+    const long long   covThrough =
+        obs.coverage.through.has_value() ? (long long)*obs.coverage.through : -1LL;
+    const long long obsLatest = obs.latest.has_value() ? (long long)*obs.latest : -1LL;
+    LOG_INFO(
+        "slack-read",
+        "conv=%u src=%s scope=%s decision=%s before=(%lld,%u,%u) after=(%lld,%u,%u) "
+        "raw=(%s,%s) disp=(%s,%s) hu=%s cov=(%s,%lld,%d) obs_latest=%lld act_latest=%lld "
+        "arr=(ret=%zu,abs=%zu) ctx=(%llu,%llu,%llu,%llu)",
+        unsigned(c),
+        src,
+        scope,
+        decision ? decision : "",
+        (long long)beforeRead,
+        beforeUnread,
+        beforeMentions,
+        (long long)after.lastRead,
+        after.unread,
+        after.mentions,
+        rawU.c_str(),
+        rawM.c_str(),
+        dispU.c_str(),
+        dispM.c_str(),
+        hu,
+        scope,
+        covThrough,
+        obs.coverage.complete ? 1 : 0,
+        obsLatest,
+        (long long)after.latest,
+        retainedArrivals,
+        absorbedArrivals,
+        (unsigned long long)context.dispatchId,
+        (unsigned long long)context.readEpoch,
+        (unsigned long long)context.arrivalEpoch,
+        (unsigned long long)context.observationEpoch
+    );
+}
+
+void SlackBackend::queueReadReconcile(const std::string &channel) {
+    if (channel.empty() || !_read)
+        return;
+    ReadIntent &in = _readIntent[channel];
+    if (in.reconcileQueued)
+        return;
+    in.reconcileQueued = true;
+    if (!in.reconcileInFlight)
+        _reconcileQueue.push_back(channel);
+    pumpReadReconcile();
+}
+
+struct SlackBackend::Read::HistScan {
+    Ts                               cursor         = 0;
+    std::optional<Ts>                observedHead;
+    std::optional<Ts>                infoLatest;
+    readstate::DispatchContext       firstPageCtx;
+    bool                             hasFirstPageCtx = false;
+    int                              pages           = 0;
+    bool                             foundUnread     = false;
+    bool                             reachedEnd      = false;
+};
+
+void SlackBackend::Read::scanMainReadHistoryPage(
+    const std::string                &channel,
+    uint64_t                          capGen,
+    Ts                                cursor,
+    std::optional<Ts>                 infoLatest,
+    std::string                       pageCursor,
+    std::shared_ptr<HistScan>         scan,
+    std::function<void()>             done
+) {
+    const std::string oldestStr = model::formatTs(cursor);
+    std::string       form =
+        pageCursor.empty()
+            ? net::formEncode({{"channel", channel}, {"limit", "200"}, {"oldest", oldestStr}})
+            : net::formEncode({
+                  {"channel", channel},
+                  {"limit", "200"},
+                  {"oldest", oldestStr},
+                  {"cursor", pageCursor},
+              });
+
+    callObserved(
+        "conversations.history",
+        std::move(form),
+        [this, channel, capGen, cursor, infoLatest, scan, done = std::move(done)](
+            const json::Document             &doc,
+            const std::string                &err,
+            const readstate::DispatchContext &ctx
+        ) mutable {
+            const auto it = b._readIntent.find(channel);
+            if (it == b._readIntent.end() || it->second.gen != capGen || it->second.pending) {
+                done();
+                return;
+            }
+            if (!scan->hasFirstPageCtx) {
+                scan->firstPageCtx    = ctx;
+                scan->hasFirstPageCtx = true;
+            }
+            if (!err.empty()) {
+                LOG_WARN(
+                    "slack",
+                    "confirmMainReadStateFromHistory: conversations.history failed (%s)",
+                    err.c_str()
+                );
+                done();
+                return;
+            }
+            const json::Value msgs = doc.root()["messages"];
+            if (scan->pages == 0) {
+                Ts maxTs = 0;
+                for (const json::Value m : msgs)
+                    maxTs = std::max(maxTs, model::parseTs(m["ts"].str()));
+                if (maxTs > 0)
+                    scan->observedHead = maxTs;
+                else if (infoLatest.has_value())
+                    scan->observedHead = infoLatest;
+            }
+            const std::string_view meId = s.me != kNoUser ? std::string_view(s.user(s.me).id)
+                                                          : std::string_view{};
+            for (const json::Value m : msgs) {
+                const Ts mts = model::parseTs(m["ts"].str());
+                if (mts <= 0)
+                    continue;
+                if (mts <= cursor) {
+                    scan->reachedEnd = true;
+                    continue;
+                }
+                if (!meId.empty() && m["user"].str() == meId)
+                    continue;
+                const Ts               threadTs = model::parseTs(m["thread_ts"].str());
+                const std::string_view subtype  = m["subtype"].str();
+                const bool             isOrdinaryReply =
+                    threadTs > 0 && threadTs != mts && subtype != "thread_broadcast";
+                if (isOrdinaryReply)
+                    continue;
+                scan->foundUnread = true;
+                break;
+            }
+            ++scan->pages;
+
+            if (scan->foundUnread) {
+                readstate::Observation obs;
+                obs.source            = readstate::Source::Reconcile;
+                obs.lastRead          = cursor;
+                obs.latest            = scan->observedHead;
+                obs.hasUnreads        = true;
+                obs.coverage.scope    = readstate::Scope::MainConversation;
+                obs.coverage.through  = scan->observedHead;
+                obs.coverage.complete = false;
+                it->second.awaitingEcho = false;
+                if (const ConvRef c = s.findConversation(channel); c != kNoConv)
+                    b.applyReadObservation(c, obs, scan->firstPageCtx, /*allowBackwardCursor=*/true);
+                done();
+                return;
+            }
+
+            const bool        hasMore = doc.root()["has_more"].boolean();
+            const std::string nextCursor =
+                std::string(doc.root()["response_metadata"]["next_cursor"].str());
+            if (!hasMore || scan->reachedEnd) {
+                readstate::Observation obs;
+                obs.source            = readstate::Source::Reconcile;
+                obs.lastRead          = cursor;
+                obs.latest            = scan->observedHead;
+                obs.display.unread    = {0, true};
+                obs.display.mentions  = {0, true};
+                obs.hasUnreads        = false;
+                obs.coverage.scope    = readstate::Scope::MainConversation;
+                obs.coverage.through  = scan->observedHead.value_or(cursor);
+                obs.coverage.complete = true;
+                it->second.awaitingEcho = false;
+                if (const ConvRef c = s.findConversation(channel); c != kNoConv)
+                    b.applyReadObservation(c, obs, scan->firstPageCtx, /*allowBackwardCursor=*/true);
+                done();
+                return;
+            }
+
+            static constexpr int kMaxConfirmPages = 5;
+            if (scan->pages < kMaxConfirmPages && !nextCursor.empty()) {
+                scanMainReadHistoryPage(
+                    channel, capGen, cursor, infoLatest, nextCursor, std::move(scan), std::move(done)
+                );
+                return;
+            }
+            LOG_WARN(
+                "slack",
+                "confirmMainReadStateFromHistory: history scan capped/incomplete"
+            );
+            done();
+        },
+        Read::Lane::Background,
+        /*quiet=*/true
+    );
+}
+
+void SlackBackend::Read::confirmMainReadStateFromHistory(const std::string &channel) {
+    const auto it     = b._readIntent.find(channel);
+    const uint64_t capGen = it != b._readIntent.end() ? it->second.gen : 0;
+    confirmMainReadStateFromHistoryBatch({{channel, capGen}}, 0, [this] {
+        b._reconcileActive = false;
+        b.pumpReadReconcile();
+    });
+}
+
+void SlackBackend::Read::confirmMainReadStateFromHistoryBatch(
+    std::vector<std::pair<std::string, uint64_t>> batch,
+    size_t                                        idx,
+    std::function<void()>                         done
+) {
+    if (idx >= batch.size()) {
+        done();
+        return;
+    }
+    const std::string channel = batch[idx].first;
+    const uint64_t    capGen  = batch[idx].second;
+    auto              next    = [this, batch = std::move(batch), idx, channel, done = std::move(done)]() mutable {
+        if (const auto it = b._readIntent.find(channel); it != b._readIntent.end()) {
+            it->second.reconcileInFlight = false;
+            if (it->second.reconcileQueued)
+                b._reconcileQueue.push_back(channel);
+        }
+        confirmMainReadStateFromHistoryBatch(std::move(batch), idx + 1, std::move(done));
+    };
+
+    const auto it = b._readIntent.find(channel);
+    if (it != b._readIntent.end() && (it->second.gen != capGen || it->second.pending)) {
+        next();
+        return;
+    }
+
+    callObserved(
+        "conversations.info",
+        net::formEncode({{"channel", channel}}),
+        [this, channel, capGen, next = std::move(next)](
+            const json::Document             &doc,
+            const std::string                &err,
+            const readstate::DispatchContext &ctx
+        ) mutable {
+            const auto it = b._readIntent.find(channel);
+            if (it != b._readIntent.end() && (it->second.gen != capGen || it->second.pending)) {
+                next();
+                return;
+            }
+            if (!err.empty()) {
+                if (err == "channel_not_found")
+                    b.markDead(channel);
+                else
+                    LOG_WARN(
+                        "slack",
+                        "confirmMainReadStateFromHistory: conversations.info failed (%s)",
+                        err.c_str()
+                    );
+                next();
+                return;
+            }
+            const auto infoObs = mapjson::conversationReadObservation(
+                doc.root()["channel"], readstate::Source::Reconcile
+            );
+            if (const ConvRef c = s.findConversation(channel); c != kNoConv)
+                b.applyReadObservation(c, infoObs, ctx, /*allowBackwardCursor=*/false);
+            const Ts cursor = infoObs.lastRead.value_or(0);
+            if (cursor <= 0) {
+                LOG_WARN("slack", "confirmMainReadStateFromHistory: missing last_read cursor");
+                next();
+                return;
+            }
+            auto scan        = std::make_shared<HistScan>();
+            scan->cursor     = cursor;
+            scan->infoLatest = infoObs.latest;
+            scanMainReadHistoryPage(
+                channel, capGen, cursor, infoObs.latest, {}, std::move(scan), std::move(next)
+            );
+        },
+        Read::Lane::Background,
+        /*quiet=*/true
+    );
+}
+
+void SlackBackend::Read::confirmMainReadState(std::vector<std::string> channels) {
+    std::vector<std::pair<std::string, uint64_t>> batch;
+    batch.reserve(channels.size());
+    for (std::string &ch : channels) {
+        ReadIntent &in       = b._readIntent[ch];
+        in.reconcileQueued   = false;
+        in.reconcileInFlight = true;
+        batch.emplace_back(std::move(ch), in.gen);
+    }
+
+    auto finishBatch = [this] {
+        b._reconcileActive = false;
+        b.pumpReadReconcile();
+    };
+
+    if (countsDisabled || countsUnavailable) {
+        confirmMainReadStateFromHistoryBatch(std::move(batch), 0, std::move(finishBatch));
+        return;
+    }
+
+    callObserved(
+        "client.counts",
+        {},
+        [this, batch = std::move(batch), finishBatch = std::move(finishBatch)](
+            const json::Document             &doc,
+            const std::string                &err,
+            const readstate::DispatchContext &ctx
+        ) mutable {
+            if (!err.empty()) {
+                if (err == "cancelled") {
+                    for (const auto &[ch, capGen] : batch) {
+                        if (const auto it = b._readIntent.find(ch); it != b._readIntent.end()) {
+                            it->second.reconcileInFlight = false;
+                            if (it->second.reconcileQueued)
+                                b._reconcileQueue.push_back(ch);
+                        }
+                    }
+                    finishBatch();
+                    return;
+                }
+                if (isMethodUnavailable(err))
+                    countsUnavailable = true;
+                confirmMainReadStateFromHistoryBatch(std::move(batch), 0, std::move(finishBatch));
+                return;
+            }
+
+            countsFailures = 0;
+            const auto snapshot = mapjson::toCounts(doc.root());
+            std::unordered_map<std::string_view, const mapjson::Counts *> byId;
+            byId.reserve(snapshot.size());
+            for (const mapjson::Counts &entry : snapshot)
+                byId[entry.id] = &entry;
+
+            std::vector<std::pair<std::string, uint64_t>> needHistory;
+            for (const auto &[ch, capGen] : batch) {
+                const auto it = b._readIntent.find(ch);
+                if (it == b._readIntent.end())
+                    continue;
+                if (it->second.gen != capGen || it->second.pending) {
+                    it->second.reconcileInFlight = false;
+                    if (it->second.reconcileQueued)
+                        b._reconcileQueue.push_back(ch);
+                    continue;
+                }
+                const auto found = byId.find(ch);
+                if (found != byId.end() && found->second->read.coverage.complete) {
+                    it->second.reconcileInFlight = false;
+                    it->second.awaitingEcho      = false;
+                    if (const ConvRef c = s.findConversation(ch); c != kNoConv)
+                        b.applyReadObservation(
+                            c, found->second->read, ctx, /*allowBackwardCursor=*/true
+                        );
+                    if (it->second.reconcileQueued)
+                        b._reconcileQueue.push_back(ch);
+                } else if (const ConvRef c = s.findConversation(ch);
+                           c != kNoConv && s.conversation(c).member) {
+                    needHistory.emplace_back(ch, capGen);
+                } else {
+                    it->second.reconcileInFlight = false;
+                    if (it->second.reconcileQueued)
+                        b._reconcileQueue.push_back(ch);
+                }
+            }
+
+            if (!needHistory.empty()) {
+                confirmMainReadStateFromHistoryBatch(
+                    std::move(needHistory), 0, std::move(finishBatch)
+                );
+                return;
+            }
+            finishBatch();
+        },
+        Read::Lane::Background,
+        /*quiet=*/true
+    );
+}
+
+void SlackBackend::pumpReadReconcile() {
+    if (_reconcileActive || _reconcileQueue.empty() || !_read)
+        return;
+    _reconcileActive = true;
+    std::vector<std::string> channels;
+    channels.reserve(_reconcileQueue.size());
+    while (!_reconcileQueue.empty()) {
+        channels.push_back(std::move(_reconcileQueue.front()));
+        _reconcileQueue.pop_front();
+    }
+    _read->confirmMainReadState(std::move(channels));
+}
+
+void SlackBackend::reconcileConversationReadState(const std::string &channel) {
+    queueReadReconcile(channel);
+}
+
+void SlackBackend::readCallObservedForTest(
+    std::string method,
+    std::string form,
+    std::function<void(const json::Document &, const std::string &, const readstate::DispatchContext &)>
+         done,
+    bool background
+) {
+    _read->callObserved(
+        std::move(method),
+        std::move(form),
+        std::move(done),
+        background ? Read::Lane::Background : Read::Lane::Normal
+    );
+}
+
+void SlackBackend::applyMarkedEvent(
+    const std::string &channel, const readstate::Observation &obs
+) {
+    const ConvRef c = _store.findConversation(channel);
+    if (c == kNoConv || !obs.lastRead.has_value() || *obs.lastRead <= 0)
+        return;
+    const Ts                   ts  = *obs.lastRead;
+    const model::Conversation &cur = _store.conversation(c);
+    if (const auto it = _readIntent.find(channel); it != _readIntent.end()) {
+        ReadIntent &in = it->second;
+        if (in.pending) {
+            if (ts != in.desired) {
+                traceReadObservation(
+                    c, obs, {}, cur.lastRead, cur.unread, cur.mentions, "defer-pending"
+                );
+                return;
+            }
+            in.awaitingEcho = false;
+        } else if (in.awaitingEcho) {
+            if (ts != in.desired) {
+                traceReadObservation(
+                    c, obs, {}, cur.lastRead, cur.unread, cur.mentions, "defer-reconcile"
+                );
+                queueReadReconcile(channel);
+                return;
+            }
+            in.awaitingEcho = false;
+        } else if (ts < cur.lastRead) {
+            traceReadObservation(
+                c, obs, {}, cur.lastRead, cur.unread, cur.mentions, "defer-backward"
+            );
+            queueReadReconcile(channel);
+            return;
+        }
+    } else if (ts < cur.lastRead) {
+        traceReadObservation(c, obs, {}, cur.lastRead, cur.unread, cur.mentions, "defer-backward");
+        queueReadReconcile(channel);
+        return;
+    }
+    if (!obs.display.unread.value.has_value()) {
+        traceReadObservation(
+            c, obs, {}, cur.lastRead, cur.unread, cur.mentions, "defer-missing-count"
+        );
+        queueReadReconcile(channel);
+        return;
+    }
+    const uint32_t dispUnread = *obs.display.unread.value;
+    if ((dispUnread == 0 && cur.latest > ts) ||
+        (dispUnread > 0 && ts == cur.lastRead && cur.unread == 0)) {
+        traceReadObservation(
+            c, obs, {}, cur.lastRead, cur.unread, cur.mentions, "defer-ambiguous"
+        );
+        queueReadReconcile(channel);
+        return;
+    }
+    applyReadObservation(c, obs, captureReadDispatch(), /*allowBackwardCursor=*/true);
 }
 
 void SlackBackend::reloadConversations() {
@@ -3642,6 +4881,10 @@ void SlackBackend::rearmReminders() {
     _read->armReminders();
 }
 
+void SlackBackend::pollUnreadCountsForTest() {
+    _read->pollUnreadCounts();
+}
+
 void SlackBackend::noteRateLimited(const std::string &method, int64_t secs) {
     _read->noteRateLimited(method, secs);
 }
@@ -3672,6 +4915,10 @@ void SlackBackend::readPages(
     _read->paginate(
         std::move(method), std::move(form), std::move(key), std::move(onPage), std::move(onDone)
     );
+}
+
+void SlackBackend::writeCall(std::string method, std::string form, ApiDone done) {
+    _read->call(std::move(method), std::move(form), std::move(done), Read::Lane::Write);
 }
 
 void SlackBackend::readCall(std::string method, std::string form, ApiDone done, bool background) {

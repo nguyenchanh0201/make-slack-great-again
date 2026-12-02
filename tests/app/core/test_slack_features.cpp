@@ -59,7 +59,9 @@ int count(std::string_view method) {
     return Log().count(method);
 }
 
+// rtm.connect refused: a polling session workspace (no live RTM link).
 const char *kWorkspace = R"({
+ "rtm.connect": {"ok": false, "error": "not_allowed_token_type"},
  "auth.test": {"ok": true, "user_id": "UME", "team_id": "T1", "team": "Lumen",
                "url": "https://lumen.slack.com/"},
  "users.list": {"ok": true, "members": [
@@ -364,7 +366,9 @@ TEST("slack features: the account's Slack theme from users.prefs.get") {
     Env e(
         R"({"users.prefs.get": {"ok": true, "prefs": {
         "ia_theme": "{\"primary\":{\"palette\":\"aubergine\"}}",
-        "sidebar_theme_custom_values": "{\"column_bg\":\"#111111\",\"menu_bg\":\"#222222\",\"active_item\":\"#333333\",\"active_item_text\":\"#444444\",\"hover_item\":\"#555555\",\"text_color\":\"#666666\",\"active_presence\":\"#777777\",\"badge\":\"#888888\"}"}}})"
+        "sidebar_theme_custom_values": "{\"column_bg\":\"#111111\",\"menu_bg\":\"#222222\",\"active_item\":\"#333333\",\"active_item_text\":\"#444444\",\"hover_item\":\"#555555\",\"text_color\":\"#666666\",\"active_presence\":\"#777777\",\"badge\":\"#888888\"}",
+        "emoji_use": "{\"+1\":5,\"eyes\":7,\"+1::skin-tone-3\":4,\"tada\":2,\"meh\":0}",
+        "preferred_skin_tone": "3"}}})"
     );
     REQUIRE(e.connect());
     CHECK(e.be->capabilities().sidebarTheme);
@@ -380,6 +384,9 @@ TEST("slack features: the account's Slack theme from users.prefs.get") {
     CHECK(err.empty());
     CHECK_STR(t.iaTheme, "{\"primary\":{\"palette\":\"aubergine\"}}");
     CHECK_STR(t.legacyValues, "#111111,#222222,#333333,#444444,#555555,#666666,#777777,#888888");
+    // The emoji habits ride along: a toned use counts for its base emoji.
+    CHECK((t.emojiUse == std::vector<std::string>{"+1", "eyes", "tada"}));
+    CHECK(t.skinTone == 3);
     // OAuth tokens can't read it.
     Env o({}, false);
     CHECK(!o.be->capabilities().sidebarTheme);
@@ -805,6 +812,9 @@ TEST("slack features: custom sidebar sections — the list, moves, create, a ref
     const int listed = count("users.channelSections.list");
     e.be->updateSection("L1", "Work", "fire");
     CHECK_STR(e.store.sections()[0].name, "Work"); // at once
+    // The move once the rename is in: the log is in arrival order, which two
+    // calls in flight together don't keep.
+    REQUIRE(pumpUntil([] { return count("users.channelSections.set") == 1; }));
     e.be->moveSection("L2", -1);
     REQUIRE(pumpUntil([] { return count("users.channelSections.set") == 2; }));
     {

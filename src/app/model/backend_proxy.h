@@ -32,6 +32,7 @@ public:
     void setNotifyLevel(ConvRef c, NotifyLevel level) override;
     void leave(ConvRef c) override;
     void openDm(UserRef u, std::function<void(ConvRef)> done) override;
+    void reopen(ConvRef c) override;
     void joinChannel(ConvRef c, ConvDone done) override;
     void createChannel(std::string name, bool isPrivate, ConvDone done) override;
     void loadChannelDirectory() override;
@@ -39,11 +40,14 @@ public:
     void setSaved(ConvRef c, Ts ts, bool on) override;
     void deleteFile(ConvRef c, Ts ts, const std::string &fileId) override;
     void deleteAttachment(ConvRef c, Ts ts, int attachmentId, Done d) override;
-    void downloadFile(const std::string &url, std::string toPath, Done done) override;
-    void setReminder(ConvRef c, Ts ts, int64_t due) override;
-    bool isAgentSession(ConvRef c) const override;
-    bool canStopSession(ConvRef c) const override;
-    void stopSession(ConvRef c) override;
+    void cancelDownload(const std::string &toPath) override { _t->cancelDownload(toPath); }
+    void downloadFile(
+        const std::string &url, std::string toPath, Done done, Progress progress = {}
+    ) override;
+    void                   setReminder(ConvRef c, Ts ts, int64_t due) override;
+    bool                   isAgentSession(ConvRef c) const override;
+    bool                   canStopSession(ConvRef c) const override;
+    void                   stopSession(ConvRef c) override;
     std::vector<AgentRole> agentRoles() const override;
     std::string            saveAgentRole(const AgentRole &role, std::string *error) override;
     void                   removeAgentRole(const std::string &id) override;
@@ -105,6 +109,7 @@ public:
     void         setPresenceMode(PresenceMode mode) override;
     void         setNamesMode(NamesMode mode) override;
     PresenceLink presenceLink() const override;
+    bool         holdsPresenceLink() const override;
     void         noteUserActivity() override;
     void         setWindowVisible(bool visible) override;
     void         setStatus(std::string emoji, std::string text, int64_t expiry, Done d) override;
@@ -151,6 +156,7 @@ public:
     void editCanvas(const std::string &fileId, std::vector<CanvasChange> changes, Done d) override;
     void deleteCanvas(const std::string &fileId, Done d) override;
     bool threadFollowed(ConvRef c, Ts root) const override;
+    Ts   threadReadFloor(ConvRef c, Ts root) const override;
     void resolveUser(UserRef u) override;
     void resolveChannel(const std::string &id) override;
     void loadSidebarTheme(std::function<void(SidebarTheme, std::string)> done) override;

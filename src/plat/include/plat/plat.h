@@ -351,6 +351,27 @@ enum class EventType : uint8_t {
     Resumed,        // woke from sleep: sockets are probably dead, reconnect
 };
 
+enum class CompositionEnd : uint8_t { None, Commit, Cancel };
+
+struct TextRange {
+    uint32_t begin = 0, end = 0; // half-open committed UTF-8 bytes
+    bool operator==(const TextRange &) const = default;
+};
+
+struct TextComposition {
+    TextRange   replacement;
+    std::string text;
+    TextRange   selection; // UTF-8 bytes relative to composition text
+    bool operator==(const TextComposition &) const = default;
+};
+
+struct TextDocument {
+    std::string                    text; // committed text only
+    uint32_t                       anchor = 0, caret = 0;
+    std::optional<TextComposition> composition;
+    bool operator==(const TextDocument &) const = default;
+};
+
 struct Event {
     EventType type   = EventType::None;
     Window   *window = nullptr;
@@ -366,6 +387,9 @@ struct Event {
     bool        repeat   = false;
     std::string text; // TextInput / TextPreedit / Drop(text) — UTF-8
     int         preeditCursorBegin = -1, preeditCursorEnd = -1; // byte offsets, -1 = hidden
+    std::optional<TextRange> textReplacement;
+    std::optional<TextRange> textSelection; // TextInput: UTF-8 selection within inserted text
+    CompositionEnd compositionEnd = CompositionEnd::None;
     std::vector<std::string> uris; // Drop: file:// URIs (local files) or other URIs
 
     ScrollPhase phase     = ScrollPhase::None; // Scroll
@@ -435,6 +459,8 @@ struct WindowDesc {
 struct TextInputState {
     bool enabled = false;
     Rect caret; // logical, relative to the window — where the IME candidate box goes
+    std::optional<TextDocument> document;
+    bool operator==(const TextInputState &) const = default;
 };
 
 class Window {
@@ -510,6 +536,14 @@ public:
     // but may block on the compositor.
     virtual void   requestFrame()                            = 0;
     virtual Canvas beginPaint()                              = 0;
+    // Variant of beginPaint() for callers that will completely overwrite
+    // `willOverwrite` (physical rects) without reading old canvas pixels (no
+    // scroll blits). Multi-buffered backends may skip copying stale pixels that
+    // lie inside `willOverwrite`.
+    virtual Canvas beginPaintOverwriting(const std::vector<Rect> &willOverwrite) {
+        (void)willOverwrite;
+        return beginPaint();
+    }
     virtual void   endPaint(const std::vector<Rect> &damage) = 0;
 
     // Answer the current DropEnter/DropMove: None rejects the drop at this
@@ -574,6 +608,8 @@ struct Notification {
     std::vector<NotificationAction> actions;        // buttons, where the OS renders them
     int                             timeoutMs = -1; // -1 = OS default
     bool                            silent    = false;
+    std::string                     soundName; // macOS resource name; empty = OS default if !silent
+    std::string                     subtitle, threadId; // native macOS context and grouping
 };
 
 // Who we are to the OS: notification sender, taskbar grouping, launcher
@@ -763,7 +799,8 @@ public:
     virtual bool launchedFromNotification() { return false; }
 
     // Unread count on the Dock icon / taskbar button / launcher entry; 0 clears.
-    virtual void setBadgeCount(int count) {}
+    // macOS: unread shows a bullet when count is zero; other backends may ignore it.
+    virtual void setBadgeCount(int count, bool unread = false) {}
 
     // ── Monitors ────────────────────────────────────────────────────────────
     virtual std::vector<Monitor> monitors() const { return {}; }
@@ -827,6 +864,9 @@ public:
     virtual bool darkMode() const              = 0;
     virtual int  doubleClickMs() const         = 0;
     virtual bool openUrl(std::string_view url) = 0;
+    // Shows a file in the system's file manager: Finder with it selected
+    // (macOS); elsewhere its folder opened (openUrl). False when that failed.
+    virtual bool revealFile(std::string_view path);
 
     // Native input injection for tests (plat/testing.h); null when the
     // backend has no way to synthesise input through the OS, and always null

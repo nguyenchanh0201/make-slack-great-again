@@ -45,6 +45,7 @@ constexpr CFTimeInterval kFrameFallback = 0.1;
 @interface PlatView : NSView <NSTextInputClient, NSDraggingSource>
 @property(nonatomic, assign) plat::cocoa::CocoaWindow *owner;
 - (void)discardComposition; // text input turned off mid-composition
+- (void)updateDocumentState:(const plat::TextInputState &)s;
 - (void)button:(plat::Button)b down:(bool)down event:(NSEvent *)ev; // press/release handler
 @end
 
@@ -159,6 +160,7 @@ public:
     void   setTextInput(const TextInputState &s) override;
     void   requestFrame() override;
     Canvas beginPaint() override;
+    Canvas beginPaintOverwriting(const std::vector<Rect> &willOverwrite) override;
     void   endPaint(const std::vector<Rect> &damage) override;
     void  *nativeHandle() const override { return (__bridge void *)window; }
     void   setDropAction(DropAction a) override { dropReply = a; }
@@ -169,6 +171,7 @@ public:
     void  viewResized();       // frame size changed
     void  backingChanged();    // backingScaleFactor / screen changed
     void  deliverFrameIfDue(); // display link tick or fallback timer
+    void  recreateDisplayLink(); // display / wake recovery
     void  stateMaybeChanged(); // zoom / miniaturize / fullscreen notifications
     void  applyCursor();       // the pointer is over us: make _cursor current
     void  pointerLeft();
@@ -273,11 +276,12 @@ public:
     bool                  notificationsAvailable() const override;
     bool                  notify(uint64_t id, const Notification &n) override;
     bool                  launchedFromNotification() override;
-    void                  setBadgeCount(int count) override;
+    void                  setBadgeCount(int count, bool unread = false) override;
 
     bool darkMode() const override;
     int  doubleClickMs() const override;
     bool openUrl(std::string_view url) override;
+    bool revealFile(std::string_view path) override;
 
     // Round 3 (cocoa_services.mm).
     std::vector<Monitor> monitors() const override;
@@ -308,6 +312,7 @@ public:
     // notificationInvoke stays false: no public API clicks a banner.
     bool       notificationProbe(uint64_t id, NotificationProbe *out) override;
     int        badgeCount() override;
+    bool       badgeUnread() override;
     // wantsAttention stays false: AppKit has no getter for a pending
     // requestUserAttention: (the Dock bounce is not observable).
     bool       fileDialogRespond(std::vector<std::string> paths) override;
@@ -347,6 +352,7 @@ public:
     void onInstanceData(int fd);
 #ifdef PLAT_TEST_HOOKS
     void confirmPanel(NSSavePanel *panel, bool sheet, bool accept); // fileDialogRespond driver
+    std::function<void(NSEvent *)> testDispatchObserver;
 #endif
     // Notification delegate callbacks (cocoa_notify.mm), on the loop thread.
     void onNotificationResponse(uint64_t id, std::string action, bool dismissed);

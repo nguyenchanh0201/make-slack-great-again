@@ -60,10 +60,13 @@ struct Log {
                 return r;
         return {};
     }
-    std::string order() const { // "a,b,c"
+    std::string order() const { // "a,b,c", without the RTM link's own traffic
         std::string s;
-        for (json::Value r : doc.root())
-            s.append(s.empty() ? "" : ",").append(r["method"].str());
+        for (json::Value r : doc.root()) {
+            const std::string_view m = r["method"].str();
+            if (m != "rtm.connect" && m != "ws-open" && !m.starts_with("ws:"))
+                s.append(s.empty() ? "" : ",").append(m);
+        }
         return s;
     }
 };
@@ -512,12 +515,20 @@ TEST("slack write: search maps channel, ts and thread; unknown channels are skip
     if (!haveServer())
         return;
     Env e;
+    model::Message cachedReply;
+    cachedReply.ts       = model::parseTs("1700000004.000500");
+    cachedReply.threadTs = model::parseTs("1700000000.000100");
+    cachedReply.text     = "cached reply";
+    std::vector<model::Message> cachedPage;
+    cachedPage.push_back(std::move(cachedReply));
+    e.store.addPage(e.dm, std::move(cachedPage));
     script(
         "search.messages",
         R"([{"ok":true,"messages":{"matches":[
             {"channel":{"id":"C1"},"ts":"1700000001.000200","permalink":"https://x/p1"},
             {"channel":{"id":"D1"},"ts":"1700000002.000300",
              "permalink":"https://x/archives/D1/p1700000002000300?thread_ts=1700000000.000100&cid=D1"},
+            {"channel":{"id":"D1"},"ts":"1700000004.000500","permalink":"https://x/archives/D1/p1700000004000500"},
             {"channel":{"id":"C404"},"ts":"1700000003.000400"}]}}])"
     );
     std::vector<model::Backend::SearchHit> hits;
@@ -527,10 +538,11 @@ TEST("slack write: search maps channel, ts and thread; unknown channels are skip
         got  = true;
     });
     REQUIRE(pumpUntil([&] { return got; }));
-    REQUIRE(hits.size() == 2);
+    REQUIRE(hits.size() == 3);
     CHECK(hits[0].conv == e.general && hits[0].ts == model::parseTs("1700000001.000200"));
     CHECK(hits[0].thread == 0);
     CHECK(hits[1].conv == e.dm && hits[1].thread == model::parseTs("1700000000.000100"));
+    CHECK(hits[2].conv == e.dm && hits[2].thread == model::parseTs("1700000000.000100"));
     const Log   log;
     json::Value q = log.get("search.messages")["form"];
     CHECK_STR(q["query"].str(), "hello world");
@@ -1024,6 +1036,18 @@ TEST("slack write: downloadFile fetches with the workspace's credentials, writes
         CHECK_FALSE(miss.ok);
         CHECK_STR(miss.err, "http 404");
         CHECK_FALSE(file::exists(none));
+        // Cancelled (the tray's Pause / Cancel): answered at once, nothing
+        // written, and the transfer's own answer never comes.
+        Result            stop;
+        const std::string halt = file::join(dir, "halt.bin");
+        e.be->downloadFile(server() + "/files-pri/T1-F1/photo.bin", halt, stop.cb());
+        e.be->cancelDownload(halt);
+        CHECK(stop.called);
+        CHECK_FALSE(stop.ok);
+        CHECK_STR(stop.err, "cancelled");
+        pumpFor(200);
+        CHECK_FALSE(file::exists(halt));
+        e.be->cancelDownload(halt); // again, or unknown: nothing
         // The backend gone before the answer: done still runs (the caller's
         // background job ends), as a failure.
         Result gone;
@@ -1053,6 +1077,9 @@ TEST("slack: on Grid the org's methods go with the org token and the workspace's
     slack::apiCall(client, a, "client.counts", {}, count);
     slack::apiCall(client, a, "subscriptions.thread.getView", "limit=10&team_id=T9", count);
     slack::apiCall(client, a, "conversations.history", "channel=C1", count);
+    // The second client.counts only once the first is in: the log is in
+    // arrival order, which two calls in flight together don't keep.
+    REQUIRE(pumpUntil([&] { return done == 3; }));
     slack::Auth plain{"xoxc-ws", "xoxd-c"}; // off Grid: no org token
     slack::apiCall(client, plain, "client.counts", {}, count);
     REQUIRE(pumpUntil([&] { return done == 4; }));
@@ -1073,6 +1100,35 @@ TEST("slack: on Grid the org's methods go with the org token and the workspace's
     const json::Value offGrid = log.get("client.counts", 1);
     CHECK_STR(offGrid["auth"].str(), "Bearer xoxc-ws");
     CHECK(offGrid["form"]["team_id"].str().empty());
+}
+
+TEST("slack write: retry/failure of earlier mark preserves write order and newest local intent") {
+    if (!haveServer())
+        return;
+    Env      e;
+    const Ts tsA = e.old;
+    const Ts tsB = e.old + 100;
+    model::Message m;
+    m.ts   = tsB;
+    m.user = e.mira;
+    std::vector<model::Message> page;
+    page.push_back(std::move(m));
+    e.store.addPage(e.general, std::move(page));
+
+    // First mark fails transiently (503) and retries, while a newer markUnread is queued.
+    script(
+        "conversations.mark",
+        R"([{"__status": 503, "__raw": "Service Unavailable"}, {"ok": true}, {"ok": true}])"
+    );
+    e.be->markRead(e.general, tsA);
+    e.be->markUnread(e.general, tsB);
+    CHECK(e.store.conversation(e.general).lastRead == tsB - 1);
+    REQUIRE(pumpUntil([&] { return Log().count("conversations.mark") == 3; }, 5000));
+    const Log log;
+    CHECK(log.get("conversations.mark", 0)["form"]["ts"].str() == model::formatTs(tsA));
+    CHECK(log.get("conversations.mark", 1)["form"]["ts"].str() == model::formatTs(tsA));
+    CHECK(log.get("conversations.mark", 2)["form"]["ts"].str() == model::formatTs(tsB - 1));
+    CHECK(e.store.conversation(e.general).lastRead == tsB - 1);
 }
 
 #endif // !_WIN32

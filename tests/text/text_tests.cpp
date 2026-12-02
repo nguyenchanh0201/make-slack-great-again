@@ -252,6 +252,44 @@ void hitRoundtrip() {
     CHECK(l->hitTest({c.x, c.y + c.h / 2}).linkId == 42);
     CHECK(l->hitTest({1, c.y + c.h / 2}).linkId == 0);
     CHECK(!l->hitTest({l->width() + 20, c.y + c.h / 2}).inside);
+
+    // HitResult::mono and HitResult::charByte (including the right half of the
+    // last character in an inline code span, where offset == spanEnd).
+    AttributedText mt;
+    Style          plain, mono;
+    mono.mono       = true;
+    mono.background = gfx::rgb(0xeeeeee);
+    mt.append("run ", plain);
+    mt.append("npm", mono);
+    mt.append(" ok", plain);
+    auto ml = Layout::build(mt, LayoutOptions{}, 1);
+    CHECK(!ml->hitTest({2, 4}).mono);
+    const auto boxes = ml->selectionRects(4, 7); // "npm" [4, 7)
+    CHECK(boxes.size() == 1);
+    if (!boxes.empty()) {
+        const gfx::RectF &b   = boxes[0];
+        const HitResult   mid = ml->hitTest({b.x + b.w / 2, b.y + b.h / 2});
+        CHECK(mid.inside && mid.mono && mid.charByte >= 4 && mid.charByte < 7);
+        const gfx::RectF lastC = ml->caretRect(6); // start of 'm'
+        const HitResult  right = ml->hitTest({b.x + b.w - 0.5f, b.y + b.h / 2});
+        CHECK(right.inside && right.mono && right.charByte == 6 && right.offset == 7);
+        CHECK(lastC.x < b.x + b.w);
+    }
+
+    // Hovering past the right edge of a wrapped line lands on that line's
+    // last grapheme start without overflowing onto the next line.
+    const std::string longWrap =
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu";
+    LayoutOptions wo;
+    wo.maxWidth = 100;
+    AttributedText wt;
+    wt.append(longWrap, Style{});
+    auto wrapped = Layout::build(wt, wo, 1);
+    CHECK(wrapped->lineCount() > 3);
+    const gfx::RectF line0 = wrapped->lineRect(0);
+    const HitResult  end0  = wrapped->hitTest({500, line0.y + line0.h / 2});
+    const HitResult  line1 = wrapped->hitTest({0, wrapped->lineRect(1).y + line0.h / 2});
+    CHECK(end0.offset < line1.offset);
 }
 
 void inlineBox() {
@@ -445,7 +483,12 @@ void inkLean() {
         st.weight       = Weight::Bold;
         const float px  = 1 / scale;
         const float one = lay("1", 1e9f, scale, st)->inkLean();
+#ifndef __APPLE__
+        // The flag of the bundled/Linux UI font's "1" is light; macOS's
+        // system font draws a "1" whose ink is centred (lean ~0), so only
+        // the per-glyph checks below hold there.
         CHECK(one > px / 2);
+#endif
         CHECK(std::fabs(lay("0", 1e9f, scale, st)->inkLean()) < px / 2);
         CHECK(std::fabs(lay("11", 1e9f, scale, st)->inkLean() - one) < px / 2);
         CHECK(std::fabs(lay("99+", 1e9f, scale, st)->inkLean()) < px);
@@ -865,6 +908,40 @@ void underlineLink() {
         l->setUnderlinedLink(0);
         CHECK(pixels(*l, scale) == plain);
         CHECK(layoutBuilds() == n0 + 2); // only the two reference layouts
+    }
+
+    // Horizontal paint culling against narrow clipRect strips is bit-exact
+    // with full unclipped paint, including large italic overhang and bars.
+    for (float scale : {1.f, 1.5f}) {
+        AttributedText ht;
+        Style          it, strike, code;
+        it.size         = 44;
+        it.italic       = true;
+        it.color        = gfx::rgb(0x112233);
+        strike.strike   = true;
+        strike.linkId   = 9;
+        strike.color    = gfx::rgb(0x1264a3);
+        code.mono       = true;
+        code.background = gfx::rgb(0xdddddd);
+        ht.append("Jonas fj ", it);
+        ht.append("link-strike", strike);
+        ht.append(" `code` tail", code);
+        auto hl = Layout::build(ht, {}, scale);
+        hl->setUnderlinedLink(9);
+        const int    W = 640, H = 90;
+        gfx::Bitmap  fullBmp(W, H), stripBmp(W, H);
+        gfx::Painter pf(fullBmp.view(), scale), ps(stripBmp.view(), scale);
+        pf.fillRect({0, 0, W / scale, H / scale}, 0xffffffff);
+        ps.fillRect({0, 0, W / scale, H / scale}, 0xffffffff);
+        hl->paint(pf, {10.25f, 8});
+        const float stripW = 16.f;
+        for (float x = 0; x < W / scale; x += stripW) {
+            ps.save();
+            ps.clipRect({x, 0, stripW, H / scale});
+            hl->paint(ps, {10.25f, 8});
+            ps.restore();
+        }
+        CHECK(std::memcmp(fullBmp.pixels(), stripBmp.pixels(), size_t(W) * H * 4) == 0);
     }
 }
 

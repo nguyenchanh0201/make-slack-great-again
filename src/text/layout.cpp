@@ -890,6 +890,7 @@ void LayoutImpl::paintImpl(gfx::Painter &p, gfx::PointF origin, const gfx::Color
     const gfx::RectF  clip = p.clipBounds();
     const float       s    = _scale;
     const float       top0 = clip.y - origin.y, bot0 = clip.bottom() - origin.y;
+    const float       clipX0 = base.x + clip.x * s, clipX1 = base.x + clip.right() * s;
     // Absolute physical → logical in the painter's current coordinates.
     auto              toLx = [&](float X) { return (X - base.x) / s; };
     auto              toLy = [&](float Y) { return (Y - base.y) / s; };
@@ -924,11 +925,14 @@ void LayoutImpl::paintImpl(gfx::Painter &p, gfx::PointF origin, const gfx::Color
             };
             while (j < l.p1 && joins(j))
                 x1 = _pieces[j].x + _pieces[j].w, ++j;
-            const SpanInfo &si = _spanInfo[r.span];
-            const float t = blY - std::round(si.asc * 0.92f), b = blY + std::round(si.desc * 0.92f);
-            p.fillRoundRect(
-                {toLx(lineX + x0), toLy(t), (x1 - x0) / s, (b - t) / s}, 3, st.background
-            );
+            if (lineX + x1 + 2 > clipX0 && lineX + x0 - 2 < clipX1) {
+                const SpanInfo &si = _spanInfo[r.span];
+                const float     t  = blY - std::round(si.asc * 0.92f),
+                                b  = blY + std::round(si.desc * 0.92f);
+                p.fillRoundRect(
+                    {toLx(lineX + x0), toLy(t), (x1 - x0) / s, (b - t) / s}, 3, st.background
+                );
+            }
             i = j;
         }
         // Glyphs, coloured per span (a run may cover several spans that
@@ -937,6 +941,10 @@ void LayoutImpl::paintImpl(gfx::Painter &p, gfx::PointF origin, const gfx::Color
             const Piece &pc = _pieces[i];
             const Run   &r  = _runs[pc.run];
             if (pc.g1 <= pc.g0)
+                continue;
+            // Margin covers italic lean and glyph side-bearings past cell advance.
+            const float pad = std::max(8.f, _spanInfo[r.span].size * 1.25f);
+            if (lineX + pc.x + pc.w + pad < clipX0 || lineX + pc.x - pad > clipX1)
                 continue;
             const float  gx0   = _glyphs[pc.g0].x;
             const bool   color = fonts::isColor(r.font);
@@ -950,20 +958,23 @@ void LayoutImpl::paintImpl(gfx::Painter &p, gfx::PointF origin, const gfx::Color
             auto         flushBar = [&] {
                 if (barSpan < 0)
                     return;
-                const Style &bs  = _styles[barSpan];
-                const auto  &m   = fonts::metrics(_spanInfo[barSpan].prim);
-                const float  sz  = _spanInfo[barSpan].size;
-                auto         bar = [&](float yOff, float thick) {
-                    const float th = std::max(1.f, std::round(thick * sz));
-                    const float y  = std::round(blY + yOff);
-                    p.fillRect(
-                        {toLx(barX0), toLy(y), (barX1 - barX0) / s, th / s}, tint ? *tint : bs.color
-                    );
-                };
-                if (underlined(bs))
-                    bar(std::max(1.f, std::round(m.underlinePos * sz)), m.underlineThick);
-                if (bs.strike)
-                    bar(-std::round(m.strikePos * sz), m.strikeThick);
+                if (barX1 > clipX0 - 2 && barX0 < clipX1 + 2) {
+                    const Style &bs  = _styles[barSpan];
+                    const auto  &m   = fonts::metrics(_spanInfo[barSpan].prim);
+                    const float  sz  = _spanInfo[barSpan].size;
+                    auto         bar = [&](float yOff, float thick) {
+                        const float th = std::max(1.f, std::round(thick * sz));
+                        const float y  = std::round(blY + yOff);
+                        p.fillRect(
+                            {toLx(barX0), toLy(y), (barX1 - barX0) / s, th / s},
+                            tint ? *tint : bs.color
+                        );
+                    };
+                    if (underlined(bs))
+                        bar(std::max(1.f, std::round(m.underlinePos * sz)), m.underlineThick);
+                    if (bs.strike)
+                        bar(-std::round(m.strikePos * sz), m.strikeThick);
+                }
                 barSpan = -1;
             };
             for (uint32_t gi = pc.g0; gi < pc.g1; ++gi) {
@@ -990,6 +1001,8 @@ void LayoutImpl::paintImpl(gfx::Painter &p, gfx::PointF origin, const gfx::Color
                 } else {
                     flushBar();
                 }
+                if (cellX + g.w + pad < clipX0 || cellX - pad > clipX1)
+                    continue;
                 int                 X, Y;
                 const cache::Glyph *cg = placeGlyph(r, g, cellX, blY, color, &X, &Y);
                 if (!cg)
@@ -1081,10 +1094,11 @@ void LayoutImpl::segments(int li, std::vector<Seg> &out) const {
             const float gw = (x1 - x0) / float(nb);
             // Left to right, like everything else here: a right-to-left
             // cluster's last grapheme is its leftmost.
+            const uint16_t sp = uint16_t(spanAt(cl));
             for (int j = 0; j < nb; ++j) {
                 const int   k = rtl ? nb - 1 - j : j;
                 const float a = rtl ? x1 - gw * float(k + 1) : x0 + gw * float(k);
-                out.push_back({bounds[k], bounds[k + 1], a, a + gw, uint16_t(spanAt(cl)), rtl});
+                out.push_back({bounds[k], bounds[k + 1], a, a + gw, sp, rtl});
             }
             g = h;
         }
@@ -1178,8 +1192,10 @@ HitResult LayoutImpl::hitTest(gfx::PointF pt) const {
             const bool left = px < (sg.x0 + sg.x1) / 2;
             r.offset        = (left != sg.rtl) ? sg.s : sg.e;
             if (inLine) {
-                r.inside = true;
-                r.linkId = _styles[sg.span].linkId;
+                r.inside   = true;
+                r.linkId   = _styles[sg.span].linkId;
+                r.mono     = _styles[sg.span].mono && sg.e > sg.s;
+                r.charByte = sg.s;
             }
             // Inline boxes and ellipsis are atomic: hit their start/end only.
             return r;
@@ -1195,8 +1211,22 @@ HitResult LayoutImpl::hitTest(gfx::PointF pt) const {
         uint32_t end = _lines[li + 1].start;
         while (end > l.start && uni::isNewline(uint8_t(_text[end - 1])))
             --end;
-        if (r.offset > end || (end == _lines[li + 1].start && r.offset == end))
-            r.offset = end == _lines[li + 1].start ? prevGrapheme(end) : end;
+        if (r.offset > end || (end == _lines[li + 1].start && r.offset == end)) {
+            if (end == _lines[li + 1].start) {
+                // Walk forward on this line alone so hovering past a wrapped
+                // line's right edge does not trigger prevGrapheme()'s full-text scan.
+                uint32_t p = l.start;
+                while (p < end) {
+                    const uint32_t n = nextGrapheme(p);
+                    if (n >= end)
+                        break;
+                    p = n;
+                }
+                r.offset = p;
+            } else {
+                r.offset = end;
+            }
+        }
         if (r.offset < l.start)
             r.offset = l.start;
     }

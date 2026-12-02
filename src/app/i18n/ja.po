@@ -64,7 +64,7 @@ msgstr "表示"
 msgid "Hide"
 msgstr "非表示"
 
-#: src/ui/controls.cpp src/ui/filebrowser.cpp src/app/screens/messages/message_dialogs.cpp src/app/screens/settings/settings_pages.cpp src/app/screens/shell/composer.cpp src/app/screens/shell/composer_popups.cpp src/app/screens/shell/scheduled_page.cpp src/app/screens/shell/session_dialogs.cpp src/app/screens/shell/shell_dialogs.cpp src/app/screens/shell/signin_dialogs.cpp src/app/screens/shell/status_dialog.cpp
+#: src/ui/controls.cpp src/ui/filebrowser.cpp src/app/screens/messages/message_dialogs.cpp src/app/screens/settings/settings_pages.cpp src/app/screens/shell/composer.cpp src/app/screens/shell/composer_popups.cpp src/app/screens/shell/downloads_tray.cpp src/app/screens/shell/scheduled_page.cpp src/app/screens/shell/session_dialogs.cpp src/app/screens/shell/shell_dialogs.cpp src/app/screens/shell/signin_dialogs.cpp src/app/screens/shell/status_dialog.cpp
 msgid "Cancel"
 msgstr "キャンセル"
 
@@ -72,7 +72,7 @@ msgstr "キャンセル"
 msgid "Open file"
 msgstr "ファイルを開く"
 
-#: src/ui/filebrowser.cpp
+#: src/ui/filebrowser.cpp src/app/screens/shell/downloads_tray.cpp
 msgid "Open"
 msgstr "開く"
 
@@ -232,7 +232,7 @@ msgstr "考え中…"
 msgid "Reading files…"
 msgstr "ファイルを読んでいます…"
 
-#: src/app/claude/backend_branch.cpp src/app/screens/shell/composer_popups.cpp src/app/screens/shell/message_search.cpp
+#: src/app/claude/backend_branch.cpp src/app/screens/shell/composer_popups.cpp src/app/screens/shell/unified_search.cpp
 msgid "Searching…"
 msgstr "検索中…"
 
@@ -774,6 +774,10 @@ msgstr "旗"
 msgid "Tomorrow"
 msgstr "明日"
 
+#: src/app/screens/common/downloads.cpp src/app/screens/messages/audio_card.cpp src/app/screens/messages/message_list.cpp src/app/update/updater.cpp
+msgid "Downloading %1"
+msgstr "%1をダウンロード中"
+
 #: src/app/screens/common/file_dialogs.cpp
 msgid "Attach files"
 msgstr "ファイルを添付"
@@ -810,19 +814,15 @@ msgstr "AIで文字起こし"
 msgid "View transcript"
 msgstr "文字起こしを表示"
 
-#: src/app/screens/messages/audio_card.cpp
+#: src/app/screens/messages/audio_card.cpp src/app/screens/messages/message_list.cpp src/app/screens/shell/downloads_tray.cpp
 msgid "Pause"
 msgstr "一時停止"
 
-#: src/app/screens/messages/audio_card.cpp
+#: src/app/screens/messages/audio_card.cpp src/app/screens/messages/message_list.cpp
 msgid "Play"
 msgstr "再生"
 
-#: src/app/screens/messages/audio_card.cpp src/app/screens/messages/message_list.cpp src/app/update/updater.cpp
-msgid "Downloading %1"
-msgstr "%1をダウンロード中"
-
-#: src/app/screens/messages/audio_card.cpp
+#: src/app/screens/messages/audio_card.cpp src/app/screens/messages/message_list.cpp
 msgid "Download failed"
 msgstr "ダウンロードに失敗しました"
 
@@ -938,13 +938,29 @@ msgstr "このファイルは空です"
 msgid "Showing the first %1 of %2 rows"
 msgstr "全%2行のうち最初の%1行を表示しています"
 
-#: src/app/screens/messages/message_list.cpp src/app/screens/messages/rows.cpp
+#: src/app/screens/messages/message_dialogs.cpp src/app/screens/messages/message_list.cpp src/app/screens/messages/rows.cpp
 msgid "Loading image…"
 msgstr "画像を読み込み中…"
 
-#: src/app/screens/messages/message_list.cpp
+#: src/app/screens/messages/message_dialogs.cpp
+msgid "Image unavailable"
+msgstr "画像を表示できません"
+
+#: src/app/screens/messages/message_dialogs.cpp src/app/screens/messages/message_list.cpp
 msgid "Download"
 msgstr "ダウンロード"
+
+#: src/app/screens/messages/message_dialogs.cpp src/app/screens/messages/message_list.cpp src/app/screens/settings/settings_dialog.cpp src/app/screens/shell/canvas_viewer.cpp src/app/screens/shell/session_status_dialog.cpp src/app/screens/shell/shell.cpp src/app/screens/shell/sidebar.cpp
+msgid "Close"
+msgstr "閉じる"
+
+#: src/app/screens/messages/message_list.cpp
+msgid "Previous image"
+msgstr ""
+
+#: src/app/screens/messages/message_list.cpp
+msgid "Next image"
+msgstr ""
 
 #: src/app/screens/messages/message_list.cpp src/app/screens/shell/shell_dialogs.cpp
 msgid "Forward"
@@ -958,9 +974,21 @@ msgstr "ブラウザで開く"
 msgid "More actions"
 msgstr "その他の操作"
 
-#: src/app/screens/messages/message_list.cpp src/app/screens/settings/settings_dialog.cpp src/app/screens/shell/canvas_viewer.cpp src/app/screens/shell/session_status_dialog.cpp src/app/screens/shell/shell.cpp
-msgid "Close"
-msgstr "閉じる"
+#: src/app/screens/messages/message_list.cpp src/app/screens/messages/thread_panel.cpp src/app/screens/shell/shell.cpp
+msgid "Thread"
+msgstr "スレッド"
+
+#: src/app/screens/messages/message_list.cpp
+msgid "Loading video…"
+msgstr ""
+
+#: src/app/screens/messages/message_list.cpp src/app/screens/shell/context_menus.cpp
+msgid "Mute"
+msgstr "ミュート"
+
+#: src/app/screens/messages/message_list.cpp src/app/screens/shell/context_menus.cpp
+msgid "Unmute"
+msgstr "ミュート解除"
 
 #: src/app/screens/messages/message_list.cpp
 msgid "No messages yet"
@@ -1002,7 +1030,7 @@ msgstr "エージェントに質問"
 msgid "Share"
 msgstr "共有"
 
-#: src/app/screens/messages/message_list.cpp
+#: src/app/screens/messages/message_list.cpp src/app/screens/messages/rows.cpp
 msgid "file"
 msgstr "ファイル"
 
@@ -1308,6 +1336,18 @@ msgid "Saved for later"
 msgstr "後で見るために保存済み"
 
 #: src/app/screens/messages/rows.cpp
+msgid "Open %1"
+msgstr "%1 を開く"
+
+#: src/app/screens/messages/rows.cpp
+msgid "Preview %1"
+msgstr "%1 をプレビュー"
+
+#: src/app/screens/messages/rows.cpp
+msgid "Download %1"
+msgstr "%1 をダウンロード"
+
+#: src/app/screens/messages/rows.cpp
 msgid "Show less"
 msgstr "折りたたむ"
 
@@ -1402,10 +1442,6 @@ msgstr "メッセージ数: %1"
 #: src/app/screens/messages/thread_export.cpp
 msgid "Downloading thread…"
 msgstr "スレッドをダウンロード中…"
-
-#: src/app/screens/messages/thread_panel.cpp src/app/screens/shell/shell.cpp
-msgid "Thread"
-msgstr "スレッド"
 
 #: src/app/screens/messages/thread_panel.cpp
 msgid "Download thread as text"
@@ -1547,7 +1583,7 @@ msgstr "12時間表示（午後2:34）"
 msgid "24-hour clock (14:34)"
 msgstr "24時間表示（14:34）"
 
-#: src/app/screens/settings/settings_dialog.cpp src/app/screens/shell/activity_page.cpp src/app/screens/shell/sidebar.cpp src/app/screens/shell/threads_page.cpp
+#: src/app/screens/settings/settings_dialog.cpp src/app/screens/shell/activity_page.cpp src/app/screens/shell/sidebar.cpp src/app/screens/shell/threads_page.cpp src/app/screens/shell/unified_search.cpp
 msgid "Threads"
 msgstr "スレッド"
 
@@ -1574,6 +1610,26 @@ msgstr "よく使う絵文字"
 #: src/app/screens/settings/settings_dialog.cpp
 msgid "Shown on a message's toolbar: a click adds the reaction, another takes it back."
 msgstr "メッセージのツールバーに表示されます。クリックでリアクションを追加し、もう一度クリックで取り消します。"
+
+#: src/app/screens/settings/settings_dialog.cpp
+msgid "Use my Slack reactions"
+msgstr "Slack のリアクションを使う"
+
+#: src/app/screens/settings/settings_dialog.cpp
+msgid "Reading your Slack reactions…"
+msgstr "Slack のリアクションを読み込んでいます…"
+
+#: src/app/screens/settings/settings_dialog.cpp
+msgid "Your Slack account has no emoji history"
+msgstr "Slack アカウントに絵文字の使用履歴がありません"
+
+#: src/app/screens/settings/settings_dialog.cpp
+msgid "Could not read your Slack reactions (%1)"
+msgstr "Slack のリアクションを読み取れませんでした（%1）"
+
+#: src/app/screens/settings/settings_dialog.cpp
+msgid "Imported %1 emoji from Slack"
+msgstr "Slack から絵文字を %1 件インポートしました"
 
 #: src/app/screens/settings/settings_dialog.cpp
 msgid "Names"
@@ -2181,16 +2237,16 @@ msgid "Show me as active while MSGA is running"
 msgstr "MSGAの実行中はアクティブと表示する"
 
 #: src/app/screens/settings/settings_pages.cpp
-msgid "Show me as active while I use MSGA (away after 30 minutes without input)"
-msgstr "MSGAを使用している間はアクティブと表示する（30分間入力がないと離席中）"
+msgid "Show me as active while I use MSGA (stops after 30 minutes without input)"
+msgstr "MSGAを使用している間はアクティブと表示する（30分間入力がないと停止）"
 
 #: src/app/screens/settings/settings_pages.cpp
 msgid "Leave my presence to the official Slack apps"
 msgstr "プレゼンスは公式Slackアプリに任せる"
 
 #: src/app/screens/settings/settings_pages.cpp
-msgid "Slack only shows you as active while a Slack app is connected. MSGA can hold that connection itself, so you no longer need the official app open to look online. The Hide button still makes you appear away. Works for workspaces added with a Slack session."
-msgstr "Slackは、Slackアプリが接続されている間だけあなたをアクティブと表示します。MSGAがその接続を自身で維持できるため、オンラインに見せるために公式アプリを開いておく必要はなくなります。非表示ボタンを押せば引き続き離席中と表示されます。Slackセッションで追加したワークスペースで動作します。"
+msgid "Slack only shows you as active while a Slack app is connected. MSGA can hold that connection itself, so you no longer need the official app open to look online. The Hide button still makes you appear away. Works for workspaces added with a Slack session; there MSGA stays connected for live messages whichever you pick, so Slack may show you active while MSGA runs."
+msgstr "Slackは、Slackアプリが接続されている間だけあなたをアクティブと表示します。MSGAがその接続を自身で維持できるため、オンラインに見せるために公式アプリを開いておく必要はなくなります。非表示ボタンを押せば引き続き離席中と表示されます。Slackセッションで追加したワークスペースで動作します。そこではどれを選んでもMSGAはリアルタイムのメッセージのために接続を維持するため、MSGAの実行中はSlackでアクティブと表示されることがあります。"
 
 #: src/app/screens/settings/settings_pages.cpp
 msgid "Slack connection"
@@ -2401,7 +2457,7 @@ msgstr "既読にする"
 msgid "Mark as unread"
 msgstr "未読にする"
 
-#: src/app/screens/shell/activity_page.cpp src/app/screens/shell/sidebar.cpp
+#: src/app/screens/shell/activity_page.cpp src/app/screens/shell/sidebar.cpp src/app/screens/shell/unified_search.cpp
 msgid "Activity"
 msgstr "アクティビティ"
 
@@ -2485,11 +2541,11 @@ msgstr "チャンネルを検索"
 msgid "Create Channel"
 msgstr "チャンネルを作成"
 
-#: src/app/screens/shell/channel_dialogs.cpp src/app/screens/shell/sidebar.cpp
+#: src/app/screens/shell/channel_dialogs.cpp src/app/screens/shell/sidebar.cpp src/app/screens/shell/unified_search.cpp
 msgid "Channels"
 msgstr "チャンネル"
 
-#: src/app/screens/shell/channel_dialogs.cpp
+#: src/app/screens/shell/channel_dialogs.cpp src/app/screens/shell/unified_search.cpp
 msgid "People"
 msgstr "メンバー"
 
@@ -2780,14 +2836,6 @@ msgid "Mute and hide"
 msgstr "ミュートして非表示"
 
 #: src/app/screens/shell/context_menus.cpp
-msgid "Mute"
-msgstr "ミュート"
-
-#: src/app/screens/shell/context_menus.cpp
-msgid "Unmute"
-msgstr "ミュート解除"
-
-#: src/app/screens/shell/context_menus.cpp
 msgid "Name conversation…"
 msgstr "会話に名前を付ける…"
 
@@ -2907,6 +2955,46 @@ msgstr "%1からログアウト"
 msgid "Sort"
 msgstr "並べ替え"
 
+#: src/app/screens/shell/downloads_tray.cpp src/app/screens/shell/voice_strip.cpp
+msgid "Dismiss"
+msgstr "閉じる"
+
+#: src/app/screens/shell/downloads_tray.cpp
+msgid "%1 of %2"
+msgstr "%1 / %2"
+
+#: src/app/screens/shell/downloads_tray.cpp
+msgid "Downloading…"
+msgstr "ダウンロード中…"
+
+#: src/app/screens/shell/downloads_tray.cpp
+msgid "Paused"
+msgstr "一時停止中"
+
+#: src/app/screens/shell/downloads_tray.cpp
+msgid "Downloaded"
+msgstr "ダウンロード済み"
+
+#: src/app/screens/shell/downloads_tray.cpp
+msgid "Couldn't download: %1"
+msgstr "ダウンロードできませんでした: %1"
+
+#: src/app/screens/shell/downloads_tray.cpp
+msgid "Resume"
+msgstr "再開"
+
+#: src/app/screens/shell/downloads_tray.cpp
+msgid "Retry"
+msgstr "再試行"
+
+#: src/app/screens/shell/downloads_tray.cpp
+msgid "Show in Finder"
+msgstr "Finder で表示"
+
+#: src/app/screens/shell/downloads_tray.cpp
+msgid "Show in folder"
+msgstr "フォルダで表示"
+
 #: src/app/screens/shell/gif_search.cpp
 msgid "GIPHY rate limit reached. Try again shortly."
 msgstr "GIPHYのレート制限に達しました。しばらくしてからもう一度お試しください。"
@@ -2968,7 +3056,7 @@ msgstr "「%1」に一致するメンバーはいません。"
 msgid "Opens the huddle in Slack for web"
 msgstr "Slack（ブラウザ版）でハドルを開きます"
 
-#: src/app/screens/shell/header.cpp src/app/screens/shell/message_search.cpp src/app/screens/shell/shortcuts.cpp
+#: src/app/screens/shell/header.cpp
 msgid "Search messages"
 msgstr "メッセージを検索"
 
@@ -2984,7 +3072,7 @@ msgstr "アクティブ"
 msgid "Away"
 msgstr "離席中"
 
-#: src/app/screens/shell/header.cpp
+#: src/app/screens/shell/header.cpp src/app/screens/shell/unified_search.cpp
 msgid "Messages"
 msgstr "メッセージ"
 
@@ -3003,18 +3091,6 @@ msgstr "ハドルが開催中です"
 #: src/app/screens/shell/message_search.cpp
 msgid "Unknown channel"
 msgstr "不明なチャンネル"
-
-#: src/app/screens/shell/message_search.cpp
-msgid "Search messages…"
-msgstr "メッセージを検索…"
-
-#: src/app/screens/shell/message_search.cpp
-msgid "Close search"
-msgstr "検索を閉じる"
-
-#: src/app/screens/shell/message_search.cpp
-msgid "No results found."
-msgstr "結果が見つかりませんでした。"
 
 #: src/app/screens/shell/profile_card.cpp
 msgid "Workspace Owner"
@@ -3036,31 +3112,11 @@ msgstr "現地時間 %1"
 msgid "Message"
 msgstr "メッセージ"
 
-#: src/app/screens/shell/quick_switcher.cpp
-msgid "Jump to a conversation…"
-msgstr "会話にジャンプ…"
-
-#: src/app/screens/shell/quick_switcher.cpp
-msgid "No conversations match."
-msgstr "一致する会話がありません。"
-
-#: src/app/screens/shell/quick_switcher.cpp
-msgid "%1 to move · %2 to switch workspace · %3 to open"
-msgstr "%1 で移動 · %2 でワークスペースを切り替え · %3 で開く"
-
-#: src/app/screens/shell/quick_switcher.cpp
-msgid "%1 to move · %2 to open"
-msgstr "%1 で移動 · %2 で開く"
-
-#: src/app/screens/shell/quick_switcher.cpp
-msgid "No matches in %1. Other workspaces have some."
-msgstr "%1 には一致する会話がありません。他のワークスペースにはあります。"
-
 #: src/app/screens/shell/saved_page.cpp
 msgid "Reminder set for %1"
 msgstr "リマインダー: %1"
 
-#: src/app/screens/shell/saved_page.cpp src/app/screens/shell/sidebar.cpp
+#: src/app/screens/shell/saved_page.cpp src/app/screens/shell/sidebar.cpp src/app/screens/shell/unified_search.cpp
 msgid "Saved messages"
 msgstr "保存済みメッセージ"
 
@@ -3080,7 +3136,7 @@ msgstr "スレッド内"
 msgid "Send now"
 msgstr "今すぐ送信"
 
-#: src/app/screens/shell/scheduled_page.cpp src/app/screens/shell/sidebar.cpp
+#: src/app/screens/shell/scheduled_page.cpp src/app/screens/shell/sidebar.cpp src/app/screens/shell/unified_search.cpp
 msgid "Scheduled messages"
 msgstr "予約済みメッセージ"
 
@@ -3173,10 +3229,6 @@ msgid "Log in to workspace"
 msgstr "ワークスペースにログイン"
 
 #: src/app/screens/shell/shell.cpp
-msgid "msga"
-msgstr "msga"
-
-#: src/app/screens/shell/shell.cpp
 msgid "Pin window on top"
 msgstr "ウィンドウを最前面に固定"
 
@@ -3239,6 +3291,14 @@ msgstr "終了"
 #: src/app/screens/shell/shell.cpp
 msgid "Notification status: %1"
 msgstr "通知の状態: %1"
+
+#: src/app/screens/shell/shell.cpp
+msgid "msga"
+msgstr "msga"
+
+#: src/app/screens/shell/shell.cpp src/app/screens/shell/unified_search.cpp
+msgid "Search %1"
+msgstr "%1 を検索"
 
 #: src/app/screens/shell/shell_agents.cpp
 msgid "That session is gone: Claude Code no longer has it."
@@ -3390,6 +3450,10 @@ msgid "Jump to a conversation"
 msgstr "会話にジャンプ"
 
 #: src/app/screens/shell/shortcuts.cpp
+msgid "Search"
+msgstr "検索"
+
+#: src/app/screens/shell/shortcuts.cpp
 msgid "New line in message"
 msgstr "メッセージ内で改行"
 
@@ -3448,6 +3512,14 @@ msgstr "ダイレクトメッセージを開く"
 #: src/app/screens/shell/sidebar.cpp src/app/screens/shell/threads_page.cpp
 msgid "you"
 msgstr "自分"
+
+#: src/app/screens/shell/sidebar.cpp
+msgid "Draft"
+msgstr "下書き"
+
+#: src/app/screens/shell/sidebar.cpp
+msgid "Draft “%1”"
+msgstr "下書き「%1」"
 
 #: src/app/screens/shell/sidebar.cpp
 msgid "Starred"
@@ -3529,6 +3601,10 @@ msgstr "表示中 — ただし公式Slackアプリが接続されていない�
 #: src/app/screens/shell/sidebar_footer.cpp
 msgid "Visible — MSGA keeps you active. Click to appear hidden."
 msgstr "表示中 — MSGAがアクティブ状態を維持しています。クリックすると非表示にします。"
+
+#: src/app/screens/shell/sidebar_footer.cpp
+msgid "Visible — MSGA isn't signalling activity, but Slack may still show you active while MSGA runs. Click to appear hidden."
+msgstr "表示中 — MSGAはアクティビティを送信していませんが、MSGAの実行中はSlackでアクティブと表示されることがあります。クリックすると非表示にします。"
 
 #: src/app/screens/shell/sidebar_footer.cpp
 msgid "Visible — using automatic presence. Click to appear hidden."
@@ -3890,6 +3966,26 @@ msgstr "%1が考え中（%2）…"
 msgid "%1 are thinking…"
 msgstr "%1が考え中…"
 
+#: src/app/screens/shell/unified_search.cpp
+msgid "Recent"
+msgstr "最近"
+
+#: src/app/screens/shell/unified_search.cpp
+msgid "%1 to move · %2 to switch workspace · %3 to open"
+msgstr "%1 で移動 · %2 でワークスペースを切り替え · %3 で開く"
+
+#: src/app/screens/shell/unified_search.cpp
+msgid "%1 to move · %2 to open"
+msgstr "%1 で移動 · %2 で開く"
+
+#: src/app/screens/shell/unified_search.cpp
+msgid "Search all messages for “%1”"
+msgstr "「%1」をすべてのメッセージから検索"
+
+#: src/app/screens/shell/unified_search.cpp
+msgid "No results found."
+msgstr "結果が見つかりませんでした。"
+
 #: src/app/screens/shell/update_bar.cpp
 msgid "A new version of msga is ready to install."
 msgstr "msgaの新しいバージョンをインストールする準備ができました。"
@@ -3909,10 +4005,6 @@ msgstr "今すぐ再起動"
 #: src/app/screens/shell/voice_strip.cpp
 msgid "Cancel voice input (Esc)"
 msgstr "音声入力をキャンセル（Esc）"
-
-#: src/app/screens/shell/voice_strip.cpp
-msgid "Dismiss"
-msgstr "閉じる"
 
 #: src/app/screens/shell/voice_strip.cpp
 msgid "Esc to cancel"
@@ -4128,6 +4220,27 @@ msgstr "ダウンロードに失敗しました: %1"
 #: src/app/update/updater.cpp
 msgid "Downloaded update is corrupt (checksum mismatch)."
 msgstr "ダウンロードした更新ファイルが破損しています（チェックサム不一致）。"
+
+#~ msgid "Show me as active while I use MSGA (away after 30 minutes without input)"
+#~ msgstr "MSGAを使用している間はアクティブと表示する（30分間入力がないと離席中）"
+
+#~ msgid "Slack only shows you as active while a Slack app is connected. MSGA can hold that connection itself, so you no longer need the official app open to look online. The Hide button still makes you appear away. Works for workspaces added with a Slack session."
+#~ msgstr "Slackは、Slackアプリが接続されている間だけあなたをアクティブと表示します。MSGAがその接続を自身で維持できるため、オンラインに見せるために公式アプリを開いておく必要はなくなります。非表示ボタンを押せば引き続き離席中と表示されます。Slackセッションで追加したワークスペースで動作します。"
+
+#~ msgid "Search messages…"
+#~ msgstr "メッセージを検索…"
+
+#~ msgid "Close search"
+#~ msgstr "検索を閉じる"
+
+#~ msgid "Jump to a conversation…"
+#~ msgstr "会話にジャンプ…"
+
+#~ msgid "No conversations match."
+#~ msgstr "一致する会話がありません。"
+
+#~ msgid "No matches in %1. Other workspaces have some."
+#~ msgstr "%1 には一致する会話がありません。他のワークスペースにはあります。"
 
 #~ msgid "Just now"
 #~ msgstr "たった今"

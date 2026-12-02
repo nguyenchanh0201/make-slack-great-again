@@ -174,14 +174,14 @@ void PainterImpl::fillRR(Painter &p, const RR &q, const RR *inner, uint32_t pm) 
     const int   x0 = std::max(floori(q.x0), s.clipX0), x1 = std::min(ceili(q.x1), s.clipX1);
     if (x1 <= x0 || y1 <= y0)
         return;
-    uint8_t  *cov = row8(p, 0);
-    uint8_t  *in  = row8(p, 1);
-    const int n   = x1 - x0;
-    for (int y = y0; y < y1; ++y) {
+    uint8_t  *cov     = row8(p, 0);
+    uint8_t  *in      = row8(p, 1);
+    const int n       = x1 - x0;
+    auto      drawRow = [&](int y) {
         const bool full = rrRow(q, y, x0, x1, cov);
         if (!inner) {
             span(p, y, x0, x1, full ? nullptr : cov, pm);
-            continue;
+            return;
         }
         // A border: the columns the inner shape fully covers are left alone,
         // so only the two edge runs are subtracted and blended, not the
@@ -195,7 +195,65 @@ void PainterImpl::fillRR(Painter &p, const RR &q, const RR *inner, uint32_t pm) 
             cov[i] = cov[i] > in[i] ? uint8_t(cov[i] - in[i]) : 0;
         span(p, y, x0, hole[0], cov, pm);
         span(p, y, hole[1], x1, cov + hb, pm);
+    };
+    const int qMid0 = clampi(ceili(q.y0 + q.r), y0, y1);
+    const int qMid1 = clampi(floori(q.y1 - q.r), qMid0, y1);
+    const int midY0 = inner ? clampi(std::max(qMid0, ceili(inner->y0 + inner->r)), y0, y1) : qMid0;
+    const int midY1 =
+        inner ? clampi(std::min(qMid1, floori(inner->y1 - inner->r)), midY0, y1) : qMid1;
+    const bool validMid = midY1 > midY0 && float(midY0) >= q.y0 + q.r &&
+                          float(midY1) <= q.y1 - q.r && float(midY0) >= q.y0 &&
+                          float(midY1) <= q.y1 &&
+                          (!inner || (float(midY0) >= inner->y0 + inner->r &&
+                                      float(midY1) <= inner->y1 - inner->r &&
+                                      float(midY0) >= inner->y0 && float(midY1) <= inner->y1));
+    if (!validMid) {
+        for (int y = y0; y < y1; ++y)
+            drawRow(y);
+        return;
     }
+    for (int y = y0; y < midY0; ++y)
+        drawRow(y);
+    if (!inner) {
+        // Straight vertical middle: coverage is independent of y, so precompute
+        // the fractional left/right edge pixels once and stream the full interior
+        // span directly without touching cov[].
+        const int   a  = clampi(floori(q.x0), x0, x1);
+        const int   b  = clampi(ceili(q.x1), x0, x1);
+        int         fa = clampi(ceili(q.x0), a, b);
+        int         fb = clampi(floori(q.x1), a, b);
+        if (fb < fa)
+            fa = fb = b;
+        const float cy = float(midY0) + 0.5f;
+        uint8_t left = 0, right = 0; // fa - a and b - fb are each 0 or 1
+        if (fa > a)
+            edgeCov(q, a, fa, cy, &left);
+        if (b > fb)
+            edgeCov(q, fb, b, cy, &right);
+        for (int y = midY0; y < midY1; ++y) {
+            if (fa > a)
+                span(p, y, a, fa, &left, pm);
+            if (fb > fa)
+                span(p, y, fa, fb, nullptr, pm);
+            if (b > fb)
+                span(p, y, fb, b, &right, pm);
+        }
+    } else {
+        int hole[2];
+        rrRow(q, midY0, x0, x1, cov);
+        rrRow(*inner, midY0, x0, x1, in, hole);
+        const int ha = hole[0] - x0, hb = hole[1] - x0;
+        for (int i = 0; i < ha; ++i)
+            cov[i] = cov[i] > in[i] ? uint8_t(cov[i] - in[i]) : 0;
+        for (int i = hb; i < n; ++i)
+            cov[i] = cov[i] > in[i] ? uint8_t(cov[i] - in[i]) : 0;
+        for (int y = midY0; y < midY1; ++y) {
+            span(p, y, x0, hole[0], cov, pm);
+            span(p, y, hole[1], x1, cov + hb, pm);
+        }
+    }
+    for (int y = midY1; y < y1; ++y)
+        drawRow(y);
 }
 
 void Painter::fillRectGradient(RectF r, PointF a, Color c0, PointF b, Color c1) {

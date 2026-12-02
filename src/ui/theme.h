@@ -130,7 +130,7 @@ enum class C : uint8_t {
     MenuDanger,
     MenuHover,
     MenuSeparator,
-    DividerSubtle, // divider.subtle: the rule under macOS's unified header
+    DividerSubtle, // divider.subtle: a faint rule (the palette's; unused for now)
     Count
 };
 
@@ -174,7 +174,6 @@ enum class Font : uint8_t {
     YouLabel,
     TileBold,      // the group-DM tile's count (0.38 of its 20 px)
     HeaderTitle,   // the conversation header's name (fonts.xxl, 600)
-    UnifiedTitle,  // …and the macOS unified header's, the workspace's there (fonts.xl, 600)
     TabBold,       // the active Messages / canvas tab (fonts.md, bold)
     Tiny,          // fonts.xs: "Also send to channel"
     PlateName,     // fonts.sm semibold: attachment chip names
@@ -215,6 +214,8 @@ void  resolveSpans(text::AttributedText &t);
 enum class Palette : uint8_t { Purple, Charcoal, Blue, Green, Custom, Count };
 
 // A user-defined palette in Slack's shape: four colours and the switches.
+// The defaults are neutral (Aubergine, nothing pinned): what a theme that
+// doesn't name a field gets. A fresh install starts on raspberryBeret().
 struct CustomPalette {
     Color primary         = 0xff3f0e40; // the rail
     Color highlight1      = 0xff3f0e40; // selection pill and accent
@@ -222,20 +223,34 @@ struct CustomPalette {
     Color important       = 0xffcd2553; // mention badge
     int   brightness      = 6;          // 0–10, 6 = the rail as designed
     bool  sidebarInverted = true;       // a dark rail over light content
-    bool  gradient        = true;       // kept for Slack round trips; drawn flat
+    bool  gradient        = true;       // blend primary and selection hues in navigation chrome
     // Pins a legacy Slack theme string names outright; 0 = derive: menu_bg / hover_item,
     // active_item_text, text_color, top_nav_bg, top_nav_text.
     Color itemHover = 0, itemSelText = 0, itemText = 0, titleBarBg = 0, titleBarText = 0;
 };
+// Slack's Raspberry Beret custom theme, pins included: the default theme.
+inline CustomPalette raspberryBeret() {
+    CustomPalette p;
+    p.primary      = 0xfff4daff;
+    p.highlight1   = 0xff9e0b2e;
+    p.highlight2   = 0xff83388a;
+    p.important    = 0xffc01343;
+    p.itemHover    = 0xffe8dfea;
+    p.itemSelText  = 0xffffffff;
+    p.itemText     = 0xff5b395e;
+    p.titleBarText = 0xff340a38;
+    return p;
+}
 
 // Everything a preview card paints for one palette in one mode.
 struct PaletteColors {
     Color rail, sidebar, bubble, hover, pill, pillInk, text, textDim, scrollThumb;
     Color accent, accentHover, accentPressed, accentSubtle, online, badge;
     Color titleBar, titleBarControl; // the rail and the dim text unless pinned
+    Color gradientEnd; // selection hue lifted for a pale custom window gradient
 };
 
-// The picks; defaults are Purple (light) and Charcoal (dark). Call
+// The picks; both default to Custom (raspberryBeret()). Call
 // App::restyle() afterwards to repaint.
 void                 setPalette(bool dark, Palette p);
 Palette              palette(bool dark);

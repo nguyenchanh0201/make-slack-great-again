@@ -225,26 +225,55 @@ void appendEdited(text::AttributedText &t) {
 
 // ── RichLabel ───────────────────────────────────────────────────────────────
 
-RichLabel::RichLabel(Context &ctx, ui::View *waiter) : _ctx(ctx), _waiter(waiter ? waiter : this) {
+RichLabel::RichLabel(Context &ctx, ui::View *waiter)
+    : _ctx(ctx), _waiter(waiter ? waiter : this), _anim(ctx, *this) {
     onLink = [this](uint32_t id) { activate(id); };
 }
 
-RichLabel::~RichLabel() {
-    _ctx.app.cancelTimer(_animTimer);
-}
+RichLabel::~RichLabel() = default;
 
 void RichLabel::windowChanged() {
-    if (!window()) {
-        _ctx.app.cancelTimer(_animTimer);
-        _animTimer = 0;
-    }
+    if (!window())
+        _anim.reset();
+}
+
+text::HitResult RichLabel::hitAt(ui::PointF local) const {
+    const text::Layout *l = textLayout();
+    if (!l)
+        return {};
+    const ui::PointF o = textOrigin();
+    if (_hitLayout == l && _hitPos.x == local.x && _hitPos.y == local.y &&
+        _hitOrigin.x == o.x && _hitOrigin.y == o.y)
+        return _hit;
+    _hit       = l->hitTest({local.x - o.x, local.y - o.y});
+    _hitPos    = local;
+    _hitOrigin = o;
+    _hitLayout = l;
+    return _hit;
+}
+
+void RichLabel::layout() {
+    _hitLayout = nullptr;
+    _anim.reset();
+    ui::Label::layout();
+}
+
+void RichLabel::styleChanged() {
+    _hitLayout = nullptr;
+    _anim.reset();
+    ui::Label::styleChanged();
 }
 
 uint8_t RichLabel::cursorAt(ui::PointF local) const {
-    // Code copies on a click: the hand over it.
-    if (!linkAt(local) && !codeAt(mapToWindow(local)).empty())
+    const text::HitResult h = hitAt(local);
+    if (onLink && h.inside && h.linkId)
         return uint8_t(plat::Cursor::Hand);
-    if (_selectable && !linkAt(local))
+    // Code copies on a click: the hand over it (without copying the text).
+    if (_codeBlock && !text().empty() && windowRect().contains(mapToWindow(local)))
+        return uint8_t(plat::Cursor::Hand);
+    if (richText() && h.inside && h.mono)
+        return uint8_t(plat::Cursor::Hand);
+    if (_selectable)
         return uint8_t(plat::Cursor::IBeam);
     return ui::Label::cursorAt(local);
 }
@@ -270,36 +299,41 @@ void RichLabel::lineAt(ui::PointF local, uint32_t *from, uint32_t *to) const {
 std::string RichLabel::codeAt(ui::PointF wp) const {
     if (_codeBlock)
         return windowRect().contains(wp) ? text() : std::string();
-    const text::Layout         *l = textLayout();
     const text::AttributedText *t = richText();
-    if (!l || !t)
+    if (!t || t->spans.empty())
         return {};
-    // Inline code: each run of mono spans (a style change inside code
-    // splits it), hit by its highlight boxes.
-    const ui::PointF o = textOrigin();
-    const ui::PointF p = mapFromWindow(wp);
-    const ui::PointF at{p.x - o.x, p.y - o.y};
-    for (size_t i = 0; i < t->spans.size();) {
-        if (!t->spans[i].style.mono) {
-            ++i;
-            continue;
-        }
-        const uint32_t from = t->spans[i].start;
-        while (i + 1 < t->spans.size() && t->spans[i + 1].style.mono)
-            ++i;
-        const uint32_t to = t->spans[i++].end;
-        for (const gfx::RectF &r : l->selectionRects(from, to))
-            if (r.contains(at))
-                return t->text.substr(from, to - from);
-    }
-    return {};
+    // Inline code: binary-search the hit grapheme's byte in t->spans (not
+    // offset, which can equal span.end on the right half of the last glyph),
+    // then expand across contiguous mono spans.
+    const text::HitResult h = hitAt(mapFromWindow(wp));
+    if (!h.inside || !h.mono)
+        return {};
+    const auto it = std::upper_bound(
+        t->spans.begin(),
+        t->spans.end(),
+        h.charByte,
+        [](uint32_t off, const text::Span &sp) { return off < sp.start; }
+    );
+    if (it == t->spans.begin())
+        return {};
+    const size_t idx = size_t(it - t->spans.begin()) - 1;
+    if (!t->spans[idx].style.mono)
+        return {};
+    size_t lo = idx, hi = idx;
+    while (lo > 0 && t->spans[lo - 1].style.mono)
+        --lo;
+    while (hi + 1 < t->spans.size() && t->spans[hi + 1].style.mono)
+        ++hi;
+    return t->text.substr(t->spans[lo].start, t->spans[hi].end - t->spans[lo].start);
 }
 
 void RichLabel::setContent(
     text::AttributedText t, std::vector<Target> targets, std::vector<std::string> images
 ) {
-    _targets = std::move(targets);
-    _images  = std::move(images);
+    _hitLayout = nullptr;
+    _anim.reset();
+    _targets   = std::move(targets);
+    _images    = std::move(images);
     _hover.clear();
     setUnderlinedLink(0);
     setRichText(std::move(t));
@@ -323,8 +357,13 @@ bool RichLabel::onEvent(ui::Event &e) {
     switch (e.type) {
     case ui::EventType::PointerMove:
     case ui::EventType::PointerLeave: {
-        // One hit test per move; the user looked up when the link changes.
-        const uint32_t id    = e.type == ui::EventType::PointerMove ? linkAt(e.pos) : 0;
+        // One hit test per move (shared with cursorAt() via hitAt()); the
+        // user looked up when the link changes.
+        uint32_t id = 0;
+        if (e.type == ui::EventType::PointerMove) {
+            const text::HitResult h = hitAt(e.pos);
+            id                      = h.inside ? h.linkId : 0;
+        }
         const auto     shown = [&] {
             std::string s;
             if (const text::AttributedText *t = richText())
@@ -493,12 +532,10 @@ void RichLabel::paint(gfx::Painter &p) {
     const text::Layout *l = textLayout();
     if (_images.empty() || !l)
         return;
-    const double next = paintEmojiBoxes(_ctx, p, *l, textOrigin(), _images, _waiter);
-    if (next >= 0 && !_animTimer && window())
-        _animTimer = _ctx.app.addTimer(int(std::ceil(next)), false, [this] {
-            _animTimer = 0;
-            update();
-        });
+    std::vector<ui::RectF> animRects;
+    const double           next =
+        paintEmojiBoxes(_ctx, p, *l, textOrigin(), _images, _waiter, &animRects);
+    _anim.schedule(next, &animRects);
 }
 
 double paintEmojiBoxes(
@@ -507,35 +544,37 @@ double paintEmojiBoxes(
     const text::Layout             &l,
     ui::PointF                      o,
     const std::vector<std::string> &images,
-    ui::View                       *waiter
+    ui::View                       *waiter,
+    std::vector<ui::RectF>         *animRects
 ) {
-    const float  scale = waiter ? waiter->windowScale() : 1.f;
+    const float      scale = waiter ? waiter->windowScale() : 1.f;
     // Animated custom emoji (Settings → Animate emoji) all run on one clock,
     // so every copy of one shows the same frame; the caller repaints when
     // the soonest of them changes.
-    const bool   anim  = ctx.images.animateEmoji() && !ui::app()->reducedMotion();
-    const double now   = ctx.app.nowMs();
-    double       next  = -1;
+    const bool       anim  = ctx.images.animateEmoji() && !ui::app()->reducedMotion();
+    const double     now   = ctx.app.nowMs();
+    double           next  = -1;
+    const ui::RectF  cb    = p.clipBounds();
+    const ui::RectF  clip{cb.x - 1, cb.y - 1, cb.w + 2, cb.h + 2};
     for (const text::InlineBox &b : l.boxes()) {
         if (b.id == 0 || b.id > images.size())
             continue;
+        const ui::RectF dst{b.rect.x + o.x, b.rect.y + o.y, b.rect.w, b.rect.h};
+        if (!ui::overlaps(dst, clip))
+            continue;
         if (images[b.id - 1] == kMessageLinkIcon) { // a message link chip's icon
-            gfx::drawIcon(
-                p,
-                gfx::Icon::MessageSquare,
-                {b.rect.x + o.x, b.rect.y + o.y, b.rect.w, b.rect.h},
-                ui::color(ui::C::Link)
-            );
+            gfx::drawIcon(p, gfx::Icon::MessageSquare, dst, ui::color(ui::C::Link));
             continue;
         }
         const ImageCache::Ref r{
             images[b.id - 1], int(std::lround(b.rect.w * scale)), int(std::lround(b.rect.h * scale))
         };
-        const ui::RectF    dst{b.rect.x + o.x, b.rect.y + o.y, b.rect.w, b.rect.h};
         ImageCache::Bitmap still;
         const gfx::Bitmap *bmp = nullptr;
         ImageCache::Frames frames;
         if (anim && (frames = ctx.images.frames(r, waiter)) && frames->size() > 1) {
+            if (animRects)
+                animRects->push_back({dst.x - 1, dst.y - 1, dst.w + 2, dst.h + 2});
             double total = 0;
             for (const gfx::AnimFrame &f : *frames)
                 total += std::max(20, f.delayMs);
@@ -563,15 +602,62 @@ double paintEmojiBoxes(
 }
 
 EmojiFrameTimer::~EmojiFrameTimer() {
-    _ctx.app.cancelTimer(_id);
+    reset();
 }
 
-void EmojiFrameTimer::schedule(double ms) {
-    if (ms < 0 || _id || !_view.window())
-        return;
-    _id = _ctx.app.addTimer(int(std::ceil(ms)), false, [this] {
+void EmojiFrameTimer::reset() {
+    if (_id) {
+        _ctx.app.cancelTimer(_id);
         _id = 0;
-        _view.update();
+    }
+    _rects.clear();
+    _dueAtMs = 0;
+    _full    = false;
+}
+
+void EmojiFrameTimer::schedule(double ms, const std::vector<ui::RectF> *rects) {
+    if (ms < 0 || !_view.window())
+        return;
+    if (_subRects && rects && !rects->empty() && !_full) {
+        for (const ui::RectF &r : *rects) {
+            bool seen = false;
+            for (const ui::RectF &e : _rects)
+                if (ui::sameRect(e, r)) {
+                    seen = true;
+                    break;
+                }
+            if (!seen) {
+                _rects.push_back(r);
+                if (_rects.size() > 16) {
+                    _full = true;
+                    _rects.clear();
+                    break;
+                }
+            }
+        }
+    } else if (!_subRects || !rects || rects->empty()) {
+        _full = true;
+    }
+    const int    delay = std::max(1, int(std::ceil(ms)));
+    const double due   = _ctx.app.nowMs() + delay;
+    if (_id && due + 4 >= _dueAtMs)
+        return;
+    if (_id)
+        _ctx.app.cancelTimer(_id);
+    _dueAtMs = due;
+    _id      = _ctx.app.addTimer(delay, false, [this] {
+        _id      = 0;
+        _dueAtMs = 0;
+        const bool full = _full || !_subRects || _rects.empty();
+        std::vector<ui::RectF> dirty;
+        dirty.swap(_rects);
+        _full = false;
+        if (full) {
+            _view.update();
+            return;
+        }
+        for (const ui::RectF &r : dirty)
+            _view.update(r);
     });
 }
 
@@ -594,6 +680,62 @@ uint32_t previewCut(std::string_view s, int *maxChars, int *maxLines) {
     }
     *maxLines -= lines - 1;
     return UINT32_MAX;
+}
+
+// Partition long plain-line runs inside a single Paragraph block into smaller
+// RichLabel chunks at safe '\n' boundaries (outside atomic entities) so hover
+// hitTest/selectionRects/painting scale with chunk size instead of the full
+// message. Dropping only the single '\n' between chunks keeps selectedText()
+// byte-exact when parts are joined with '\n'.
+void splitParagraph(
+    const mrkdwn::Rich                         &r,
+    uint32_t                                    start,
+    uint32_t                                    end,
+    bool                                        allowSplit,
+    std::vector<std::pair<uint32_t, uint32_t>> &out
+) {
+    out.clear();
+    if (!allowSplit || end <= start) {
+        out.push_back({start, end});
+        return;
+    }
+    constexpr int      kChunkLines     = 16;
+    constexpr int      kPrefChunkLines = 12;
+    constexpr uint32_t kChunkBytes     = 2048;
+    constexpr uint32_t kPrefChunkBytes = 1536;
+    if (end - start <= 256) {
+        out.push_back({start, end});
+        return;
+    }
+    size_t   ei           = 0;
+    uint32_t blockedUntil = 0;
+    uint32_t curStart     = start;
+    int      lines        = 0;
+    for (uint32_t pos = start; pos < end; ++pos) {
+        if (r.text[pos] != '\n')
+            continue;
+        ++lines;
+        while (ei < r.entities.size() && r.entities[ei].start <= pos) {
+            const mrkdwn::Entity &e = r.entities[ei++];
+            if (e.kind != mrkdwn::Kind::Quote && e.kind != mrkdwn::Kind::Bold &&
+                e.kind != mrkdwn::Kind::Italic && e.kind != mrkdwn::Kind::Underline &&
+                e.kind != mrkdwn::Kind::Strike && e.kind != mrkdwn::Kind::Pre)
+                blockedUntil = std::max(blockedUntil, e.end());
+        }
+        if (pos <= curStart || pos + 1 >= end || pos < blockedUntil)
+            continue;
+        const bool blank =
+            r.text[pos + 1] == '\n' || (pos > curStart && r.text[pos - 1] == '\n');
+        const uint32_t len  = pos - curStart;
+        const bool     want = lines >= kChunkLines || len >= kChunkBytes ||
+                          (blank && (lines >= kPrefChunkLines || len >= kPrefChunkBytes));
+        if (want) {
+            out.push_back({curStart, pos});
+            curStart = pos + 1;
+            lines    = 0;
+        }
+    }
+    out.push_back({curStart, end});
 }
 
 // buildBody and bodyTexts in one: with a column, the labels are made; with
@@ -625,6 +767,7 @@ uint32_t walkBody(
         return l;
     };
     auto finish = [&](RichLabel *l, text::AttributedText &t, bool last) {
+        b.lastEntity = -1;
         if (last && o.edited)
             appendEdited(t);
         if (texts)
@@ -669,11 +812,24 @@ uint32_t walkBody(
         text::AttributedText t;
         switch (bl.kind) {
         case mrkdwn::BlockKind::Paragraph: {
-            RichLabel *l = label(parent);
-            b.append(t, bl.start, bl.end);
-            if (cutHere)
-                t.append("\xE2\x80\xA6", b.base);
-            finish(l, t, last);
+            std::vector<std::pair<uint32_t, uint32_t>> chunks;
+            splitParagraph(r, bl.start, bl.end, o.maxLines == 0, chunks);
+            ui::View *host = parent;
+            if (host && chunks.size() > 1) {
+                // Zero-spacing container avoids introducing a 2-px paragraph gap at
+                // internal chunk splits.
+                host = parent->add<ui::View>();
+                host->style().spacing(0);
+            }
+            for (size_t ci = 0; ci < chunks.size(); ++ci) {
+                const bool isLast = ci + 1 == chunks.size();
+                t                 = {};
+                RichLabel *l      = label(host);
+                b.append(t, chunks[ci].first, chunks[ci].second);
+                if (isLast && cutHere)
+                    t.append("\xE2\x80\xA6", b.base);
+                finish(l, t, last && isLast);
+            }
             break;
         }
         case mrkdwn::BlockKind::ListItem: {

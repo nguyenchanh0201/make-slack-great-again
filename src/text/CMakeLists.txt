@@ -32,6 +32,10 @@ add_library(msga_text STATIC
     layout.cpp
     unicode.cpp
 )
+# Hot shaping, hit-testing, paint culling, and glyph-cache lookup loops run on
+# every hover move and scroll frame; -O2 costs only ~5.6 KB of .text in MinSizeRel.
+set_source_files_properties(layout.cpp glyph_cache.cpp PROPERTIES
+    COMPILE_OPTIONS "$<$<CONFIG:MinSizeRel>:$<IF:$<CXX_COMPILER_ID:MSVC>,/O2,-O2>>")
 target_include_directories(msga_text PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(msga_text PUBLIC msga_gfx msga_flags
     PRIVATE msga_base ${MSGA_FT_TARGET} ${MSGA_HB_TARGET})

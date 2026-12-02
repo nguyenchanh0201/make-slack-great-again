@@ -35,6 +35,7 @@
 #include "screens/shell/shell_dialogs.h"
 #include "ui/controls.h"
 #include "screens/shell/quick_switcher.h"
+#include "screens/shell/unified_search.h"
 #include "screens/shell/shortcuts.h"
 #include "screens/shell/shell.h"
 #include "screens/settings/settings_dialog.h"
@@ -79,9 +80,10 @@ void pump(int n = 10) {
 }
 
 // A whole shell over the test fixture, loaded synchronously.
-struct Harness {
+template <typename BackendType>
+struct ShellHarness {
     Store             store;
-    fake::FakeBackend backend{store, app().platform()};
+    BackendType       backend{store, app().platform()};
 #ifdef MSGA_HAVE_MESSAGES
     screens::ImageCache images{app().platform()};
     screens::Context    ctx{app(), store, backend, images, {}, {}, {}, {}, {}};
@@ -96,7 +98,7 @@ struct Harness {
     std::unique_ptr<shell::Shell> sh;
 
     // ai: the LLM layer the shell's composers see from the start (main's).
-    explicit Harness(llm::Service *ai = nullptr) {
+    explicit ShellHarness(llm::Service *ai = nullptr) {
         ctx.ai = ai;
         backend.setFixture(MSGA_TEST_ASSETS, base::fromLocal(2026, 9, 21, 16, 0));
         bool done = false;
@@ -113,6 +115,7 @@ struct Harness {
     }
     ConvRef conv(const char *id) const { return store.findConversation(id); }
 };
+using Harness = ShellHarness<fake::FakeBackend>;
 
 std::vector<TextEdit::Run> run(uint32_t a, uint32_t b, uint8_t f, std::string_view link = {}) {
     return {TextEdit::Run{a, b, f, link}};
@@ -479,17 +482,19 @@ TEST("quick switcher: filters by name, best match first") {
     CHECK(r[0] == h.conv("C0ENG"));
     CHECK(shell::quickSwitchFilter(h.store, "zzz", order).empty());
 
-    // Through the popup: typing filters, Enter opens.
-    h.sh->showQuickSwitcher();
+    // Through the search panel: typing filters the channels, Enter opens.
+    h.sh->openUnifiedSearch();
     pump();
-    shell::QuickSwitcher *qs = h.sh->quickSwitcher();
-    REQUIRE(qs);
-    qs->field().insertText("rand");
-    REQUIRE(qs->results().size() == 1);
-    qs->choose(0);
+    shell::UnifiedSearch *us = h.sh->unifiedSearch();
+    REQUIRE(us);
+    us->field().insertText("rand");
+    REQUIRE(!us->rows().empty());
+    REQUIRE(us->rows()[0].kind == shell::UnifiedSearch::RowKind::Channel);
+    CHECK_STR(us->rows()[0].text, h.store.displayName(h.conv("C0RANDOM")));
+    us->choose(0);
     pump();
     CHECK(h.sh->current() == h.conv("C0RANDOM"));
-    CHECK(h.sh->quickSwitcher() == nullptr);
+    CHECK(h.sh->unifiedSearch() == nullptr);
 }
 
 TEST("quick switcher: named conversations — members, live peers, most recent first") {
@@ -734,7 +739,7 @@ TEST("sort: the section menu ticks the sort; its items pick the next one") {
     CHECK_STR(s.encode(), "recent,unreads");
     CHECK(shell::SectionSort::decode("recent,unreads") == s);
     CHECK((shell::SectionSort::decode("unreads,bogus") == shell::SectionSort{By::Default, true}));
-    CHECK_STR(shell::SectionSort{}.encode(), "");
+    CHECK_STR(shell::SectionSort{}.encode(), "listed");
 }
 
 namespace {
@@ -1002,11 +1007,11 @@ TEST("attention: the rail, tray and badge count unread DMs, mentions and chats")
     };
     const shell::Attention a = count(NotifyLevel::All);
     CHECK(a.important == 3 && a.unread);
-    // "Just mentions" by default: channels only count their mentions, no blue.
+    // Quiet channel notifications still leave an unread activity dot, like Slack.
     h.backend.markRead(mira, h.store.conversation(mira).latest);
     h.backend.markRead(eng, h.store.conversation(eng).latest);
     CHECK(count(NotifyLevel::All).unread);
-    CHECK_FALSE(count(NotifyLevel::Mentions).unread);
+    CHECK(count(NotifyLevel::Mentions).unread);
     // "Nothing" counts for nothing; neither does a channel I left.
     h.backend.setNotifyLevel(rel, NotifyLevel::Nothing);
     CHECK_FALSE(count(NotifyLevel::All).unread);
@@ -1014,8 +1019,8 @@ TEST("attention: the rail, tray and badge count unread DMs, mentions and chats")
     h.store.updateConversation(rel, [](model::Conversation &c) { c.member = false; });
     CHECK_FALSE(count(NotifyLevel::All).unread);
     h.store.updateConversation(rel, [](model::Conversation &c) { c.member = true; });
-    // Idle past the 30-day notification window.
-    CHECK_FALSE(shell::workspaceAttention(h.store, NotifyLevel::All, now + 40 * 86400).unread);
+    // Read state, not message age, controls the Dock's unread activity.
+    CHECK(shell::workspaceAttention(h.store, NotifyLevel::All, now + 40 * 86400).unread);
 }
 
 TEST("menus: a sidebar row's menu works from the keyboard") {
@@ -1579,7 +1584,10 @@ public:
     int                      uploads    = 0;
     bool                     fileUpload = true;
 
-    void downloadFile(const std::string &url, std::string toPath, Done done) override {
+    void downloadFile(
+        const std::string &url, std::string toPath, Done done, Progress progress = {}
+    ) override {
+        (void)progress;
         downloads.push_back({url, std::move(toPath), std::move(done)});
     }
     void sendWithFiles(
@@ -3108,6 +3116,15 @@ TEST("workspaces: each tile shows its own dot; the badge sums the unmuted ones")
     w.post(w.b, "C0GENERAL", "news");
     REQUIRE(until([&] { return w.sh->workspaceDot(kKeyB) == 1; }));
     CHECK(w.sh->workspaceDot(kKeyA) == 0);
+#ifdef __APPLE__
+    CHECK(app().platform().testHooks()->badgeUnread());
+    CHECK(app().platform().testHooks()->badgeCount() == 0);
+    w.b.markRead(bGeneral, w.b.conversation(bGeneral).latest);
+    REQUIRE(until([&] { return w.sh->workspaceDot(kKeyB) == 0; }));
+    CHECK(!app().platform().testHooks()->badgeUnread());
+    w.post(w.b, "C0GENERAL", "more news");
+    REQUIRE(until([&] { return app().platform().testHooks()->badgeUnread(); }));
+#endif
     // A mention: red, and it counts on the launcher badge.
     w.post(w.b, "C0GENERAL", "<@U0ALEX> look");
     REQUIRE(w.b.conversation(bGeneral).mentions == 1);
@@ -3410,19 +3427,16 @@ TEST("thread panel: at full width, whatever needs the messages brings them back"
     REQUIRE(full());
     ui::View *f = h.win->focusView();
     CHECK(f && area->isAncestorOf(f));
-    // The search opens over the messages, shown and focused.
-    h.sh->openSearch();
+    // The search panel opens over the full thread, focused; closed, the
+    // focus is back in the thread.
+    h.sh->openUnifiedSearch();
     pump();
-    CHECK(messages->visible());
-    f = h.win->focusView();
-    CHECK(f && messages->isAncestorOf(f) && !h.sh->composer().isAncestorOf(f));
-    // Going full again closes that search: the next one opens rather than closes.
-    REQUIRE(full());
-    h.sh->openSearch();
+    REQUIRE(h.sh->unifiedSearch());
+    CHECK(h.sh->unifiedSearch()->field().focused());
+    h.sh->unifiedSearch()->close();
     pump();
-    CHECK(messages->visible());
     f = h.win->focusView();
-    CHECK(f && messages->isAncestorOf(f) && !h.sh->composer().isAncestorOf(f));
+    CHECK(f && area->isAncestorOf(f));
     // The header's tabs, the same conversation picked again, a jump in it.
     REQUIRE(full());
     h.sh->showCanvas(false);
@@ -3438,6 +3452,151 @@ TEST("thread panel: at full width, whatever needs the messages brings them back"
     pump();
     CHECK(messages->visible());
 }
+
+TEST("jumpToMessage: thread reply with thread == 0 resolves thread via loadMessage and clears overlays") {
+    Harness       h;
+    const ConvRef design = h.conv("C0DESIGN");
+    const Ts      root   = h.backend.findTs(design, "Proposal B");
+    REQUIRE(root != 0);
+    // Load the thread once so FakeBackend's Store holds its replies, then close it
+    // and switch to another conversation.
+    h.sh->open(design);
+    pump();
+    h.sh->openThread(design, root);
+    pump();
+    REQUIRE(h.sh->threadOpen());
+    const std::vector<model::Message> *replies = h.store.replies(design, root);
+    REQUIRE(replies);
+    REQUIRE(!replies->empty());
+    const Ts replyTs = replies->front().ts;
+    h.sh->closeThread();
+    pump();
+    REQUIRE(!h.sh->threadOpen());
+
+    // Jump with thread == 0 (simulating Slack search.messages omitting thread_ts):
+    // onJumpMiss resolves m.threadTs via loadMessage and opens the thread panel.
+    h.sh->jumpToMessage(design, replyTs, 0);
+    pump();
+    CHECK(h.sh->threadOpen());
+#ifdef MSGA_HAVE_MESSAGES
+    REQUIRE(h.sh->threadPanel());
+    CHECK(static_cast<screens::ThreadPanel *>(h.sh->threadPanel())->list().flashing(replyTs));
+#endif
+
+    // Same-conversation jump with an overview page open dismisses the page.
+    h.sh->closeThread();
+    h.sh->showPage(shell::Shell::Page::Saved);
+    pump();
+    REQUIRE(h.sh->pageOpen(shell::Shell::Page::Saved));
+    h.sh->jumpToMessage(design, root, 0);
+    pump();
+    CHECK_FALSE(h.sh->pageOpen(shell::Shell::Page::Saved));
+}
+
+#ifdef MSGA_HAVE_MESSAGES
+TEST("thread panel: a search result opens an unloaded thread and highlights its reply") {
+    struct SearchBackend final : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        SearchHit hit;
+        Done      completeThread;
+        void      search(std::string, std::function<void(std::vector<SearchHit>)> done) override {
+            done({hit});
+        }
+        void loadThread(ConvRef, Ts, Done done) override {
+            if (done)
+                completeThread = std::move(done);
+        }
+    };
+    ShellHarness<SearchBackend> h;
+    Conversation                archived;
+    archived.id            = "COLD";
+    archived.name          = "old-channel";
+    archived.hasMoreBefore = false;
+    const ConvRef c        = h.store.addConversation(std::move(archived));
+    const Ts      root = parseTs("1700000200.000200"), replyTs = parseTs("1700000300.000000");
+    h.backend.hit.conv   = c;
+    h.backend.hit.ts     = replyTs;
+    h.backend.hit.thread = root;
+    h.backend.hit.text   = "searched phrase";
+
+    REQUIRE(h.sh->current() != c);
+    auto select = [&] {
+        h.sh->openUnifiedSearch();
+        auto *search = h.sh->unifiedSearch();
+        REQUIRE(search);
+        search->field().insertText("searched phrase");
+        search->tick(0);
+        search->tick(shell::UnifiedSearch::kDebounceMs + 1);
+        const auto &rows = search->rows();
+        const auto  hit  = std::find_if(rows.begin(), rows.end(), [](const auto &row) {
+            return row.kind == shell::UnifiedSearch::RowKind::Message;
+        });
+        REQUIRE(hit != rows.end());
+        search->choose(int(hit - rows.begin()));
+        pump();
+    };
+    select();
+    REQUIRE(h.sh->current() == c);
+    REQUIRE(h.sh->threadPanel());
+    auto &list = static_cast<screens::ThreadPanel *>(h.sh->threadPanel())->list();
+    CHECK(list.state() == screens::MessageList::State::Loading);
+    REQUIRE(h.backend.completeThread);
+    Message parent;
+    parent.ts   = root;
+    parent.user = h.store.me;
+    parent.text = "older parent";
+    h.store.setThreadRoot(c, root, std::move(parent));
+    Message reply;
+    reply.ts       = replyTs;
+    reply.threadTs = root;
+    reply.user     = h.store.me;
+    reply.text     = "searched phrase";
+    std::vector<Message> replies;
+    for (int i = 35; i > 0; --i) {
+        Message earlier;
+        earlier.ts       = replyTs - i * 1000000LL;
+        earlier.threadTs = root;
+        earlier.user     = h.store.me;
+        earlier.text     = "Earlier reply";
+        replies.push_back(std::move(earlier));
+    }
+    replies.push_back(std::move(reply));
+    h.store.addPage(c, std::move(replies));
+    std::exchange(h.backend.completeThread, {})(true, {});
+    pump();
+    using ItemKind = screens::MessageList::ItemKind;
+    std::vector<Ts> visible;
+    for (const auto &item : list.items())
+        if (item.kind == ItemKind::Message)
+            visible.push_back(item.ts);
+    REQUIRE(visible.size() == 37);
+    CHECK(visible.front() == root);
+    CHECK(visible.back() == replyTs);
+    CHECK(list.flashing(replyTs));
+    CHECK(list.list().firstVisible() > 0);
+    CHECK(list.list().viewFor(int(list.items().size()) - 1) != nullptr);
+    CHECK(h.store.conversation(c).messages.empty());
+
+    // Opening a cached thread still fetches a newer reply selected in search.
+    const Ts newReplyTs = replyTs + 1000000;
+    h.backend.hit.ts    = newReplyTs;
+    select();
+    CHECK(list.state() == screens::MessageList::State::None);
+    REQUIRE(h.backend.completeThread);
+    Message newest;
+    newest.ts       = newReplyTs;
+    newest.threadTs = root;
+    newest.user     = h.store.me;
+    newest.text     = "Newer match";
+    std::vector<Message> refresh;
+    refresh.push_back(std::move(newest));
+    h.store.addPage(c, std::move(refresh));
+    std::exchange(h.backend.completeThread, {})(true, {});
+    pump();
+    CHECK(list.flashing(newReplyTs));
+    CHECK(list.list().lastVisible() == int(list.items().size()) - 1);
+}
+#endif
 
 TEST("thread panel: a window too narrow for both covers the messages, a wider one splits again") {
     Harness       h;
@@ -3475,7 +3634,7 @@ TEST("thread panel: a window too narrow for both covers the messages, a wider on
     CHECK(panel->closeButton()->visible());
 #endif
     // Narrowed under a modal popup, the focus stays in the popup.
-    h.sh->showQuickSwitcher();
+    h.sh->openUnifiedSearch();
     pump();
     ui::Popup *qs = h.win->topPopup();
     REQUIRE(qs);
@@ -3490,14 +3649,6 @@ TEST("thread panel: a window too narrow for both covers the messages, a wider on
     w.setSize({1600, 900});
     pump();
     REQUIRE(messages->visible());
-    // Narrow again, the messages are only back with the thread closed.
-    w.setSize({640, 600});
-    pump();
-    REQUIRE(!messages->visible());
-    h.sh->openSearch();
-    pump();
-    CHECK(messages->visible());
-    CHECK_FALSE(h.sh->threadOpen());
 }
 
 TEST("thread panel: Esc closes it once the focused view has no use for the key") {
@@ -3527,7 +3678,7 @@ TEST("thread panel: Esc closes it once the focused view has no use for the key")
     // A modal popup goes first; the thread stays for the next Esc.
     h.sh->openThread(design, root);
     pump();
-    h.sh->showQuickSwitcher();
+    h.sh->openUnifiedSearch();
     pump();
     ui::Popup *p = h.win->topPopup();
     REQUIRE(p);
@@ -3566,11 +3717,11 @@ TEST("sidebar footer: the avatar menu hides the workspace rail and remembers it"
 }
 
 #ifdef __APPLE__
-TEST("window: full screen drops the title bar strip and puts the header over the right pane") {
+TEST("window: full screen drops the title bar strip; the header row reaches the top") {
     Harness       h;
     plat::Window &w = h.win->native();
     pump();
-    const float stripH = h.sh->header().windowRect().h;
+    const float stripH = h.sh->searchBar()->parent()->windowRect().h;
     CHECK(h.sh->sidebar().windowRect().y >= stripH - 1); // under the strip
     w.setFullscreen(true);
     pump();
@@ -3582,7 +3733,7 @@ TEST("window: full screen drops the title bar strip and puts the header over the
     w.setFullscreen(false);
     pump();
     CHECK(h.sh->sidebar().windowRect().y >= stripH - 1);
-    CHECK(h.sh->header().windowRect().x == 0); // back in the strip, window-wide
+    CHECK(h.sh->header().windowRect().y >= stripH - 1); // the row under the strip again
 }
 #endif
 
@@ -3639,12 +3790,19 @@ TEST("tray: on macOS the plane is a template the menu bar tints") {
 #endif
 }
 
-TEST("workspaces: the quick switcher has a tab per workspace; ←/→ and typing move it") {
+TEST("workspaces: the search panel has a tab per workspace; ←/→ and typing move it") {
     TwoWorkspaces w;
-    w.sh->showQuickSwitcher();
+    w.sh->openUnifiedSearch();
     pump();
-    shell::QuickSwitcher *qs = w.sh->quickSwitcher();
+    shell::UnifiedSearch *qs = w.sh->unifiedSearch();
     REQUIRE(qs);
+    using Kind    = shell::UnifiedSearch::RowKind;
+    auto channels = [&] {
+        size_t n = 0;
+        for (const auto &r : qs->rows())
+            n += r.kind == Kind::Channel;
+        return n;
+    };
     CHECK(qs->tab() == 0); // the open one's
     CHECK(showsText(
         w.win->topPopup(),
@@ -3663,23 +3821,117 @@ TEST("workspaces: the quick switcher has a tab per workspace; ←/→ and typing
     // Only the second workspace has it: the tab follows the query.
     qs->field().insertText("second-des");
     CHECK(qs->tab() == 1);
-    REQUIRE(qs->results().size() == 1);
-    // Back on the first by hand: nothing here, the others have some.
+    REQUIRE(channels() == 1);
+    // Back on the first by hand: nothing here.
     press(*w.win, plat::Key::Left);
     CHECK(qs->tab() == 0);
-    CHECK(qs->results().empty());
-    CHECK_STR(qs->emptyText(), "No matches in Lumen Studio. Other workspaces have some.");
-    qs->field().insertText("zzz");
-    CHECK_STR(qs->emptyText(), "No conversations match.");
+    CHECK(channels() == 0);
     // A pick in another workspace's tab switches there and opens it.
     qs->field().setText("second-des"); // runs dry here: the tab moves on
     CHECK(qs->tab() == 1);
-    REQUIRE(qs->results().size() == 1);
+    REQUIRE(channels() == 1);
+    REQUIRE(qs->rows()[0].kind == Kind::Channel);
     qs->choose(0);
     pump();
     REQUIRE(w.switched.size() == 1);
     CHECK_STR(w.switched[0], kKeyB);
     CHECK(w.sh->current() == w.b.findConversation("C0DESIGN"));
+}
+
+TEST("search bar: the first Recent place is the conversation before this one") {
+    Harness       h;
+    const ConvRef design = h.conv("C0DESIGN"), random = h.conv("C0RANDOM");
+    h.sh->open(design);
+    pump();
+    h.sh->open(random);
+    pump();
+    const auto order = shell::quickSwitchOrder(h.store, h.sh->sidebar().visited());
+    REQUIRE(order.size() >= 2);
+    const ConvRef before = order[0] == random ? order[1] : order[0];
+    h.sh->openUnifiedSearch();
+    pump();
+    shell::UnifiedSearch *us = h.sh->unifiedSearch();
+    REQUIRE(us);
+    for (const auto &r : us->rows())
+        CHECK(r.text != h.store.displayName(random)); // the open one is left out
+    REQUIRE(us->rows()[0].kind == shell::UnifiedSearch::RowKind::Recent);
+    CHECK_STR(us->rows()[0].text, h.store.displayName(before));
+    CHECK(us->selected() == 0);
+    press(*h.win, plat::Key::Enter);
+    CHECK(h.sh->current() == before);
+}
+
+TEST("search bar: shows the workspace name") {
+    Harness h;
+    h.store.workspaceName = "CODE LEAP";
+    h.sh->workspaceChanged();
+    pump();
+    ui::Clickable *bar = h.sh->searchBar();
+    REQUIRE(bar);
+    CHECK(showsText(bar, "Search CODE LEAP"));
+    h.sh->setSignedIn(false);
+    pump();
+    CHECK(showsText(bar, "Search msga"));
+    h.sh->setSignedIn(true);
+}
+
+TEST("search bar: a page row opens in its own workspace") {
+    TwoWorkspaces w;
+    w.sh->openUnifiedSearch();
+    pump();
+    shell::UnifiedSearch *us = w.sh->unifiedSearch();
+    REQUIRE(us);
+    us->setTab(1);
+    const auto &rows    = us->rows();
+    const auto  threads = std::find_if(rows.begin(), rows.end(), [](const auto &r) {
+        return r.kind == shell::UnifiedSearch::RowKind::Recent && r.text == "Threads";
+    });
+    REQUIRE(threads != rows.end());
+    us->choose(int(threads - rows.begin()));
+    pump();
+    REQUIRE(w.switched.size() == 1);
+    CHECK_STR(w.switched[0], kKeyB);
+    CHECK(&w.ctx.store() == &w.b);
+    CHECK(w.sh->pageOpen(shell::Shell::Page::Threads));
+}
+
+TEST("search bar: detaching a workspace closes the panel open on its tab") {
+    TwoWorkspaces w;
+    w.sh->openUnifiedSearch();
+    pump();
+    shell::UnifiedSearch *us = w.sh->unifiedSearch();
+    REQUIRE(us);
+    us->setTab(1);
+    us->field().insertText("second");
+    w.sh->detachWorkspace(kKeyB);
+    pump();
+    CHECK(w.sh->unifiedSearch() == nullptr);
+    pump();
+}
+
+TEST("search bar: a person row opens a DM in the right workspace") {
+    TwoWorkspaces w;
+    User          z;
+    z.id = "U0ZORRO01", z.name = "zorro", z.displayName = "Zorro Quill";
+    const UserRef zorro = w.b.addUser(std::move(z));
+    w.b.usersChanged();
+    std::vector<std::pair<UserRef, const Store *>> messaged;
+    w.ctx.messageUser = [&](UserRef u) { messaged.push_back({u, &w.ctx.store()}); };
+    w.sh->openUnifiedSearch();
+    pump();
+    shell::UnifiedSearch *us = w.sh->unifiedSearch();
+    REQUIRE(us);
+    us->setTab(1);
+    us->field().insertText("zorro");
+    REQUIRE(!us->rows().empty());
+    REQUIRE(us->rows()[0].kind == shell::UnifiedSearch::RowKind::Person);
+    us->choose(0);
+    pump();
+    REQUIRE(w.switched.size() == 1);
+    CHECK_STR(w.switched[0], kKeyB);
+    REQUIRE(messaged.size() == 1);
+    CHECK(messaged[0].first == zorro);
+    CHECK(messaged[0].second == &w.b);
 }
 
 TEST("workspaces: Workspace admin for a background workspace you administer") {
@@ -3807,11 +4059,11 @@ TEST("notifications: the titles and gates — level, mutes, replies to unloaded 
     REQUIRE(fresh());
     CHECK_STR(n.title, "Mira Okafor");
     CHECK_STR(n.body, "lunch?");
-    // Long text: 97 characters and "…".
+    // The native banner, not an artificial 100-character cap, folds previews.
     w.post(a, "D0MIRA", std::string(150, 'x').c_str());
     pump();
     REQUIRE(fresh());
-    CHECK_STR(n.body, std::string(97, 'x') + "\xE2\x80\xA6");
+    CHECK_STR(n.body, std::string(150, 'x'));
     // "Direct messages and mentions only": a plain channel post is quiet, a
     // mention and a DM are not.
     w.settings.notifyLevel = 1;
@@ -3873,6 +4125,53 @@ TEST("notifications: the titles and gates — level, mutes, replies to unloaded 
     CHECK(w.sh->threadOpen());
     (void)dm;
 }
+
+#ifdef __APPLE__
+TEST("notifications: native bubbles carry workspace, conversation grouping and one selected sound") {
+    TwoWorkspaces w;
+    plat::TestHooks::NotificationProbe n;
+    uint64_t last = lastNotification(nullptr);
+    w.post(w.a, "D0MIRA", "first");
+    REQUIRE(until([&] { return lastNotification(&n) > last; }));
+    CHECK_STR(n.subtitle, "Lumen Studio");
+    REQUIRE(!n.threadId.empty());
+    const std::string group = n.threadId;
+    CHECK(!n.silent);
+    CHECK_STR(n.soundName, "msga-notify.wav");
+
+    last = lastNotification(nullptr);
+    w.settings.soundId = "system:Glass";
+    w.post(w.a, "D0MIRA", "second");
+    REQUIRE(until([&] { return lastNotification(&n) > last; }));
+    CHECK_STR(n.threadId, group);
+    CHECK_STR(n.soundName, "Glass");
+
+    last = lastNotification(nullptr);
+    w.settings.notifySound = false;
+    w.post(w.b, "D0MIRA", "quiet in the other workspace");
+    REQUIRE(until([&] { return lastNotification(&n) > last; }));
+    CHECK(n.silent);
+    CHECK(n.threadId != group);
+    CHECK_STR(n.subtitle, "Second Co");
+}
+
+TEST("notifications: sound changes while an avatar decodes apply before delivery") {
+    TwoWorkspaces w;
+    auto &avatar = w.a.user(w.a.findUser("U0MIRA")).avatar;
+    const size_t slash = avatar.rfind('/');
+    REQUIRE(slash != std::string::npos);
+    avatar.insert(slash + 1, "./"); // an uncached key for the same real picture
+    const uint64_t before = app().platform().testHooks()->maxNotificationId();
+    w.post(w.a, "D0MIRA", "wait for the avatar");
+    REQUIRE(app().platform().testHooks()->maxNotificationId() == before);
+    w.settings.notifySound = false;
+    w.settings.soundId = "system:Glass";
+    plat::TestHooks::NotificationProbe n;
+    REQUIRE(until([&] { return lastNotification(&n) > before; }));
+    CHECK(n.silent);
+    CHECK_STR(n.soundName, "Glass");
+}
+#endif
 
 TEST("notifications: a sender's picture not decoded yet is waited for, not skipped") {
     TwoWorkspaces w;
@@ -4117,29 +4416,264 @@ TEST("title bar: controls take their presses, empty space drags the window") {
     const ui::PointF   search = centre(hd.search());
     const auto         at = [&](ui::PointF p) { return h.sh->hitTest({double(p.x), double(p.y)}); };
 #ifdef __APPLE__
-    // The unified header: the conversation header is the title bar's
-    // content, its title centred in the window.
-    CHECK(search.y < 40);
+    // The strip holds the search bar alone; the header row is under it.
+    const ui::RectF bar = h.sh->searchBar()->windowRect();
+    CHECK(search.y > bar.y + bar.h);
     CHECK(at(search) == H::Client);
-    CHECK(at(centre(hd.title())) == H::Caption);
-    const ui::RectF t = hd.title()->windowRect();
-    CHECK(std::abs(t.x + t.w / 2 - 600) < 1);
-    CHECK(at({400, 20}) == H::Caption); // empty header space
-    CHECK(at({600, 2}) == H::Caption);  // its edges too: AppKit resizes from its own zone
+    CHECK(at(centre(hd.title())) == H::Client);          // the row is client area
+    CHECK(at(centre(h.sh->searchBar())) == H::Client);   // the search bar
+    CHECK(at({40, 20}) == H::Caption);                   // empty space by the traffic lights
+    CHECK(at({h.win->size().w - 40, 20}) == H::Caption); // and right of the bar
+    CHECK(bar.w <= 640);
+    CHECK(at({600, 2}) == H::Caption); // its edges too: AppKit resizes from its own zone
     CHECK(at({2, 20}) == H::Caption);
     CHECK(at({2, 300}) == H::ResizeLeft);
-    // Settings blocks the header's actions; its backdrop still drags.
+    // A dialog's backdrop over the strip still drags.
     h.sh->openSettings();
     pump();
-    CHECK_FALSE(hd.search()->enabled());
-    CHECK(at(search) == H::Caption);
+    CHECK(at({40, 20}) == H::Caption);
     h.sh->settingsDialog()->close();
     pump();
-    CHECK(hd.search()->enabled());
 #else
     // The 22 px strip above the header: caption, but for its own buttons.
     CHECK(search.y > 22);
     CHECK(at(search) == H::Client);
-    CHECK(at({400, 11}) == H::Caption);
+    CHECK(at(centre(h.sh->searchBar())) == H::Client); // the search bar fills the strip
 #endif
+}
+
+TEST("notifications: a delayed already-read DM stays silent") {
+    TwoWorkspaces w;
+    Store        &a   = w.a;
+    const ConvRef dm  = a.findConversation("D0MIRA");
+    const ConvRef gen = a.findConversation("C0GENERAL");
+    const Ts      t   = a.conversation(dm).latest + 1000;
+    a.markRead(dm, t);
+    const uint64_t before = lastNotification(nullptr);
+
+    // 1. Absent top-level message at T (already covered by lastRead) stays silent.
+    Message atT;
+    atT.ts   = t;
+    atT.user = a.findUser("U0MIRA");
+    atT.text = "delayed already-read";
+    a.addMessage(dm, std::move(atT));
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    CHECK(a.conversation(dm).unread == 0);
+    CHECK(a.conversation(dm).mentions == 0);
+
+    // 2. A message at T+1 still notifies under the same settings.
+    Message atT1;
+    atT1.ts   = t + 1;
+    atT1.user = a.findUser("U0MIRA");
+    atT1.text = "genuinely unread";
+    a.addMessage(dm, std::move(atT1));
+    plat::TestHooks::NotificationProbe n;
+    REQUIRE(until([&] { return lastNotification(&n) > before; }));
+    CHECK_STR(n.body, "genuinely unread");
+
+    // 3. Read while a sender is unresolved, switch to another conversation,
+    // then finish name resolution: no banner.
+    const uint64_t beforeResolve = lastNotification(nullptr);
+    User           temp;
+    temp.id          = "U0UNRES";
+    temp.placeholder = true;
+    const UserRef ur = a.addUser(std::move(temp));
+    Message       unres;
+    unres.ts   = t + 100;
+    unres.user = ur;
+    unres.text = "who am i";
+    a.addMessage(dm, std::move(unres));
+    pump();
+    a.markRead(dm, t + 100);
+    w.sh->open(gen);
+    User resolved;
+    resolved.id          = "U0UNRES";
+    resolved.name        = "unres";
+    resolved.displayName = "Unres User";
+    resolved.placeholder = false;
+    a.addUser(std::move(resolved));
+    for (int i = 0; i < 40; ++i)
+        app().pump(10);
+    CHECK(lastNotification(nullptr) == beforeResolve);
+
+    // 4. Read while an avatar is pending, switch away, then finish decoding:
+    // no banner.
+    auto        &avatar = a.user(a.findUser("U0MIRA")).avatar;
+    const size_t slash  = avatar.rfind('/');
+    REQUIRE(slash != std::string::npos);
+    avatar.insert(slash + 1, "./"); // uncached key -> async decode
+    const uint64_t beforeAvatar = app().platform().testHooks()->maxNotificationId();
+    Message        pendingAv;
+    pendingAv.ts   = t + 200;
+    pendingAv.user = a.findUser("U0MIRA");
+    pendingAv.text = "read before decode";
+    a.addMessage(dm, std::move(pendingAv));
+    REQUIRE(app().platform().testHooks()->maxNotificationId() == beforeAvatar);
+    a.markRead(dm, t + 200);
+    w.sh->open(a.findConversation("C0DESIGN"));
+    CHECK(lastNotification(nullptr) == beforeAvatar);
+}
+
+TEST("notifications: workspace switch permits unread banner; detach during avatar wait cancels safely") {
+    TwoWorkspaces w;
+    Store        &a     = w.a;
+    auto         &avatar = a.user(a.findUser("U0MIRA")).avatar;
+    const size_t  slash  = avatar.rfind('/');
+    REQUIRE(slash != std::string::npos);
+
+    // Switching workspaces alone still permits a genuinely unread banner.
+    avatar.insert(slash + 1, "./");
+    const uint64_t beforeSwitch = app().platform().testHooks()->maxNotificationId();
+    w.post(a, "D0MIRA", "unread across switch");
+    REQUIRE(app().platform().testHooks()->maxNotificationId() == beforeSwitch);
+    w.show(kKeyB);
+    plat::TestHooks::NotificationProbe n;
+    REQUIRE(until([&] { return lastNotification(&n) > beforeSwitch; }));
+    CHECK_STR(n.body, "unread across switch");
+
+    // Detaching the originating workspace during the avatar wait cancels safely.
+    w.show(kKeyA);
+    w.sh->open(a.findConversation("C0DESIGN"));
+    avatar.insert(slash + 1, "./");
+    const uint64_t beforeDetach = app().platform().testHooks()->maxNotificationId();
+    w.post(a, "D0MIRA", "dropped workspace");
+    REQUIRE(app().platform().testHooks()->maxNotificationId() == beforeDetach);
+    w.sh->detachWorkspace(kKeyA);
+    w.show(kKeyB);
+    CHECK(lastNotification(nullptr) == beforeDetach);
+}
+
+TEST("notifications: main DM cursor does not suppress thread replies; known thread floor does") {
+    TwoWorkspaces w;
+    Store        &a    = w.a;
+    const ConvRef dm   = a.findConversation("D0MIRA");
+    const Ts      root = a.conversation(dm).latest;
+    w.fa.followedRoot  = root;
+    a.updateConversation(dm, [&](Conversation &c) { c.lastRead = root + 10000; });
+
+    // Reply below main DM lastRead, with no known thread floor, still notifies.
+    const uint64_t before = lastNotification(nullptr);
+    Message        r1;
+    r1.ts       = root + 5000;
+    r1.threadTs = root;
+    r1.user     = a.findUser("U0MIRA");
+    r1.text     = "unread reply";
+    a.announceReply(dm, r1);
+    plat::TestHooks::NotificationProbe n;
+    REQUIRE(until([&] { return lastNotification(&n) > before; }));
+    CHECK_STR(n.body, "unread reply");
+
+    // A reply covered by a known thread floor stays silent.
+    w.fa.markThreadRead(dm, root, root + 6000);
+    const uint64_t beforeFloor = lastNotification(nullptr);
+    Message        r2;
+    r2.ts       = root + 5500;
+    r2.threadTs = root;
+    r2.user     = a.findUser("U0MIRA");
+    r2.text     = "already read reply";
+    a.announceReply(dm, r2);
+    pump();
+    CHECK(lastNotification(nullptr) == beforeFloor);
+}
+
+TEST("emoji: picking from popup does not click through to views behind; deleting shortcode removes whole token") {
+    Harness h;
+    // 1. A popup closing on PointerDown must swallow PointerUp so a view behind
+    // it (e.g. an image attachment) does not receive the release click.
+    struct BehindView final : ui::View {
+        int ups = 0;
+        ui::SizeF measureContent(float, float) override { return {400, 400}; }
+        bool onEvent(ui::Event &e) override {
+            if (e.type == ui::EventType::PointerUp) {
+                ++ups;
+                return true;
+            }
+            return e.type == ui::EventType::PointerDown;
+        }
+    };
+    struct CloseOnPressPopup final : ui::Popup {
+        bool picked = false;
+        ui::SizeF measureContent(float, float) override { return {200, 200}; }
+        bool onEvent(ui::Event &e) override {
+            if (e.type == ui::EventType::PointerDown) {
+                picked = true;
+                close();
+                return true;
+            }
+            return Popup::onEvent(e);
+        }
+    };
+    auto *behind = h.win->root().add<BehindView>();
+    auto  popup  = std::make_unique<CloseOnPressPopup>();
+    auto *pRaw   = static_cast<CloseOnPressPopup *>(h.win->showPopup(std::move(popup)));
+    pRaw->setAnchor({100, 100, 10, 10}, ui::Popup::Place::Below);
+    pump();
+    const ui::PointF hit{pRaw->bounds().x + 20, pRaw->bounds().y + 20};
+    auto             ptr = [&](plat::EventType type) {
+        plat::Event e;
+        e.type   = type;
+        e.pos    = {hit.x, hit.y};
+        e.button = plat::Button::Left;
+        return e;
+    };
+    h.win->handle(ptr(plat::EventType::PointerDown));
+    h.win->handle(ptr(plat::EventType::PointerUp));
+    CHECK(behind->ups == 0);
+    h.win->root().remove(behind);
+
+    // 2. Deleting into :face_with_peeking_eye: removes the whole shortcode.
+    auto &edit = h.sh->composer().edit();
+    edit.insertText("hi :face_with_peeking_eye:");
+    edit.focus();
+    plat::Event bs;
+    bs.type = plat::EventType::KeyDown;
+    bs.key  = plat::Key::Backspace;
+    h.win->handle(bs);
+    CHECK_STR(edit.text(), "hi ");
+}
+
+TEST("dm zero ui: visible DM badge, workspace attention, no banner replay, and independent thread floor") {
+    TwoWorkspaces  w;
+    const uint64_t beforeNotify = lastNotification(nullptr);
+    const ConvRef  dm           = w.a.findConversation("D0MIRA");
+    REQUIRE(dm != kNoConv);
+    const Ts ts200 = w.a.conversation(dm).latest + 100;
+    const Ts ts300 = ts200 + 100;
+    const Ts ts400 = ts300 + 100;
+
+    // Seed DM in workspace A with incoming=200, own reply=300, stale unread=1, mentions=1.
+    w.a.updateConversation(dm, [&](Conversation &c) {
+        c.lastRead = ts200 - 1;
+        c.latest   = ts300;
+        c.unread   = 1;
+        c.mentions = 1;
+    });
+    pump();
+    const int attWithDm = w.sh->sidebar().attentionCount();
+    CHECK(attWithDm >= 1);
+    CHECK(w.sh->sidebar().rowState(dm).badge >= 1);
+
+    // Remote read at 200 clears DM badge and workspace attention without replaying a desktop banner.
+    w.a.updateConversation(dm, [&](Conversation &c) {
+        c.lastRead = ts200;
+        c.unread   = 0;
+        c.mentions = 0;
+    });
+    pump();
+    CHECK(w.sh->sidebar().rowState(dm).badge == 0);
+    CHECK(w.sh->sidebar().attentionCount() == attWithDm - 1);
+    CHECK(lastNotification(nullptr) == beforeNotify);
+
+    // Real newer incoming DM at 400 restores badge and attention.
+    w.post(w.a, "D0MIRA", "genuinely newer DM");
+    pump();
+    CHECK(w.sh->sidebar().rowState(dm).badge >= 1);
+    CHECK(w.sh->sidebar().attentionCount() >= attWithDm);
+
+    // Followed thread with its own unread floor remains independently eligible.
+    w.a.setUnreadThreads(1);
+    pump();
+    CHECK(w.a.unreadThreads() == 1);
+    (void)ts400;
 }

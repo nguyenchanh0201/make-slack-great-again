@@ -7,6 +7,7 @@
 #include "app/llm/service.h"
 #include "app/media/audio_player.h"
 #include "support/fake_llm_server.h"
+#include "app/model/downloads.h"
 #include "app/model/jobs.h"
 #include "app/screens/common/avatar_initial.h"
 #include "app/screens/common/icon_button.h"
@@ -148,20 +149,46 @@ struct DownloadingBackend : fake::FakeBackend {
     std::vector<Asked>       asked;
     std::vector<std::string> resolved;         // resolveChannel ids
     bool                     reminders = true; // Capabilities::messageReminders
+    // Older pages served one per loadHistory, newest first (empty: the fake's
+    // single page).
+    std::vector<std::vector<model::Message>> older;
+    int                                      historyLoads = 0;
+    void loadHistory(ConvRef conv, Ts before, Done done) override {
+        if (older.empty())
+            return FakeBackend::loadHistory(conv, before, std::move(done));
+        ++historyLoads;
+        app().platform().post([this, conv, done = std::move(done)] {
+            std::vector<model::Message> page = std::move(older.front());
+            older.erase(older.begin());
+            const bool more = !older.empty();
+            _store.addPage(conv, std::move(page));
+            _store.updateConversation(conv, [more](model::Conversation &c) {
+                c.hasMoreBefore = more;
+            });
+            done(true, "");
+        });
+    }
     void         resolveChannel(const std::string &id) override { resolved.push_back(id); }
     Capabilities capabilities() const override {
         Capabilities c     = FakeBackend::capabilities();
         c.messageReminders = reminders;
         return c;
     }
-    void downloadFile(const std::string &url, std::string toPath, Done done) override {
+    void downloadFile(
+        const std::string &url, std::string toPath, Done done, Progress progress = {}
+    ) override {
         asked.push_back({url, toPath});
-        const size_t at = url.find(".test/");
-        std::string  body;
-        const bool   ok = at != std::string::npos &&
-                          file::readAll(asset(url.substr(at + 6).c_str()), &body) &&
-                          file::writeAtomic(toPath, body);
-        app().platform().post([done, ok] { done(ok, ok ? "" : "http 404"); });
+        const size_t  at = url.find(".test/");
+        std::string   body;
+        const bool    ok = at != std::string::npos &&
+                           file::readAll(asset(url.substr(at + 6).c_str()), &body) &&
+                           file::writeAtomic(toPath, body);
+        const int64_t n  = int64_t(body.size());
+        app().platform().post([done, ok, progress, n] {
+            if (ok && progress)
+                progress(n / 2, n); // halfway, as the network reports it
+            done(ok, ok ? "" : "http 404");
+        });
     }
 };
 
@@ -233,6 +260,16 @@ ui::View *findByTooltip(ui::View *v, std::string_view needle) {
         return v;
     for (size_t i = 0; i < v->childCount(); ++i)
         if (ui::View *f = findByTooltip(v->child(i), needle))
+            return f;
+    return nullptr;
+}
+
+// The view whose tooltip is exactly `tip` ("Forward", not "Forward message").
+ui::View *findByExactTooltip(ui::View *v, std::string_view tip) {
+    if (v->tooltip() == tip)
+        return v;
+    for (size_t i = 0; i < v->childCount(); ++i)
+        if (ui::View *f = findByExactTooltip(v->child(i), tip))
             return f;
     return nullptr;
 }
@@ -975,6 +1012,108 @@ TEST(
     e.store.addMessage(later, msg(mira, 6000, "arrives later"));
     pump(4);
     CHECK_FALSE(e.list->flashing(6000 * 1000000LL));
+}
+
+TEST("anchoring: jumpTo — a search hit pages back further than one page, and stops once past it") {
+    Env                  e(true);
+    const model::UserRef mira = e.store.findUser("U0MIRA");
+    model::Conversation  c;
+    c.id               = "C0DEEP";
+    c.name             = "deep";
+    c.hasMoreBefore    = true;
+    const ConvRef deep = e.store.addConversation(std::move(c));
+    std::vector<model::Message> head;
+    for (int s = 9000; s <= 9900; s += 100)
+        head.push_back(msg(mira, s, "recent"));
+    e.store.addPage(deep, std::move(head));
+    for (int top : {8000, 7000, 6000, 5000}) {
+        std::vector<model::Message> page;
+        for (int s = top; s < top + 1000; s += 100)
+            if (s != 6550)
+                page.push_back(msg(mira, s, "older"));
+        e.backend.older.push_back(std::move(page));
+    }
+    e.store.updateConversation(deep, [](model::Conversation &x) { x.hasMoreBefore = true; });
+    e.list->showConversation(deep);
+    pump(10);
+    // Three pages back: each page that doesn't bring it asks for the next.
+    e.list->jumpTo(6100 * 1000000LL);
+    REQUIRE(until([&] { return e.list->flashing(6100 * 1000000LL); }));
+    CHECK(e.backend.older.size() == 1); // found: no page past it
+    // A deleted target inside what is loaded: dropped, no further loads.
+    const int loads = e.backend.historyLoads;
+    e.list->jumpTo(6550 * 1000000LL);
+    pump(10);
+    CHECK_FALSE(e.list->flashing(6550 * 1000000LL));
+    CHECK(e.backend.historyLoads == loads);
+}
+
+TEST("anchoring: jumpTo — older unloaded message in already-open scrollable DM") {
+    Env                  e(true);
+    const model::UserRef mira = e.store.findUser("U0MIRA");
+    model::Conversation  c;
+    c.id               = "C0DEEPDM";
+    c.name             = "deep-dm";
+    c.kind             = model::ConvKind::Dm;
+    c.dmUser           = mira;
+    c.hasMoreBefore    = true;
+    const ConvRef deep = e.store.addConversation(std::move(c));
+    std::vector<model::Message> head;
+    for (int s = 9000; s <= 12900; s += 100)
+        head.push_back(msg(mira, s, "recent"));
+    e.store.addPage(deep, std::move(head));
+    std::vector<model::Message> olderPage;
+    for (int s = 8000; s < 9000; s += 100)
+        olderPage.push_back(msg(mira, s, "older"));
+    e.backend.older.push_back(std::move(olderPage));
+    e.store.updateConversation(deep, [](model::Conversation &x) { x.hasMoreBefore = true; });
+    e.list->showConversation(deep);
+    pump(10);
+    REQUIRE(e.list->list().firstVisible() > 3);
+    const int loadsBefore = e.backend.historyLoads;
+    e.list->jumpTo(8100 * 1000000LL);
+    REQUIRE(until([&] { return e.list->flashing(8100 * 1000000LL); }));
+    CHECK(e.backend.historyLoads > loadsBefore);
+}
+
+TEST("anchoring: jumpTo — main-timeline miss invokes onJumpMiss") {
+    Env                  e(true);
+    const model::UserRef mira = e.store.findUser("U0MIRA");
+    model::Conversation  c;
+    c.id               = "C0MISS";
+    c.name             = "miss";
+    c.kind             = model::ConvKind::Dm;
+    c.dmUser           = mira;
+    c.hasMoreBefore    = true;
+    const ConvRef conv = e.store.addConversation(std::move(c));
+    std::vector<model::Message> head;
+    for (int s = 9000; s <= 12900; s += 100)
+        head.push_back(msg(mira, s, "recent"));
+    e.store.addPage(conv, std::move(head));
+    std::vector<model::Message> olderPage;
+    for (int s = 8000; s < 9000; s += 100)
+        if (s != 8550)
+            olderPage.push_back(msg(mira, s, "older"));
+    e.backend.older.push_back(std::move(olderPage));
+    e.store.updateConversation(conv, [](model::Conversation &x) { x.hasMoreBefore = true; });
+    e.list->showConversation(conv);
+    pump(10);
+    REQUIRE(e.list->list().firstVisible() > 3);
+
+    std::vector<std::pair<ConvRef, Ts>> misses;
+    e.list->onJumpMiss = [&](ConvRef cRef, Ts ts) { misses.emplace_back(cRef, ts); };
+
+    // Case 1: within loaded span (not present in main timeline, e.g. recent thread reply)
+    e.list->jumpTo(9550 * 1000000LL);
+    REQUIRE(misses.size() == 1);
+    CHECK(misses[0].first == conv);
+    CHECK(misses[0].second == 9550 * 1000000LL);
+
+    // Case 2: older than loaded span, paged back and still absent
+    e.list->jumpTo(8550 * 1000000LL);
+    REQUIRE(until([&] { return misses.size() == 2; }));
+    CHECK(misses[1].first == conv);
+    CHECK(misses[1].second == 8550 * 1000000LL);
 }
 
 TEST("actions: a reaction pill toggles mine; the newest message on screen marks read") {
@@ -1758,8 +1897,9 @@ TEST("actions: a shared message's files open in the viewer, never deleted or for
     pump(2);
     ui::Popup *viewer = e.win->topPopup();
     REQUIRE(viewer != nullptr);
-    ui::View *download = findByTooltip(viewer, "Download");
-    ui::View *forward  = findByTooltip(viewer, "Forward");
+    // The viewer's own buttons (its thread panel has "Forward message").
+    ui::View *download = findByExactTooltip(viewer, "Download");
+    ui::View *forward  = findByExactTooltip(viewer, "Forward");
     REQUIRE(download != nullptr);
     REQUIRE(forward != nullptr);
     CHECK(download->visible());
@@ -2270,46 +2410,215 @@ TEST("image: \"Copy full image\" of a Slack-hosted image copies the original, no
     wipe(dir);
 }
 
-TEST("actions: the file bar's Download saves the original where asked, a job until written") {
-    const std::string dir = tempDir("download");
+TEST("actions: Download saves the original into Downloads, numbered, with progress") {
+    Env           e(true);
+    const ConvRef general = e.conv("C0GENERAL");
+    Ts            ts      = 0;
+    std::string   path;
+    for (model::Message &m : e.store.conversation(general).messages)
+        for (model::File &f : m.extras().files)
+            if (f.name == "signups-week-37.csv") {
+                ts     = m.ts;
+                f.path = path = "https://files.csv.test/transcodes/signups.bin";
+                f.original    = "https://files.csv.test/files/signups-week-37.csv";
+            }
+    REQUIRE(ts != 0);
+    e.list->showConversation(general);
+    pump(10);
+    const std::string dir = app().platform().standardDir(plat::StandardDir::Downloads);
+    REQUIRE(!dir.empty());
+    const std::string first = file::join(dir, "signups-week-37.csv");
+    const std::string again = file::join(dir, "signups-week-37 (1).csv");
+    file::remove(first);
+    file::remove(again);
+    auto &list = model::downloads();
+    for (const auto &it : std::vector(list.items()))
+        list.remove(it.id);
+    // No dialog: straight into Downloads, listed for the tray, a job too.
+    e.list->downloadFile(ts, path);
+    REQUIRE(list.items().size() == 1);
+    CHECK_STR(list.items()[0].name, "signups-week-37.csv");
+    CHECK_STR(list.items()[0].path, first);
+    CHECK(list.items()[0].state == model::Downloads::State::Running);
+    REQUIRE(model::jobs().count() == 1);
+    CHECK_STR(model::jobs().descriptions()[0], "Downloading signups-week-37.csv");
+    REQUIRE(until([&] { return model::jobs().count() == 0; }));
+    CHECK(list.items()[0].state == model::Downloads::State::Done);
+    CHECK(list.items()[0].total > 0); // the progress reached it
+    CHECK(list.items()[0].received == list.items()[0].total);
+    REQUIRE(e.backend.asked.size() == 1);
+    CHECK_STR(e.backend.asked[0].url, "https://files.csv.test/files/signups-week-37.csv");
+    std::string want, got;
+    REQUIRE(file::readAll(asset("files/signups-week-37.csv"), &want));
+    REQUIRE(file::readAll(first, &got));
+    CHECK(got == want);
+    // Again: the name is taken, so " (1)".
+    e.list->downloadFile(ts, path);
+    REQUIRE(list.items().size() == 2);
+    CHECK_STR(list.items()[1].path, again);
+    REQUIRE(until([&] { return model::jobs().count() == 0; }));
+    CHECK(file::exists(again));
+    file::remove(first);
+    file::remove(again);
+    for (const auto &it : std::vector(list.items()))
+        list.remove(it.id);
+}
+
+TEST(
+    "rich: a Markdown file preview renders headings, emphasis, code, lists, quotes, rules and links"
+) {
+    std::vector<std::string>   links;
+    const text::AttributedText t = markdownPreviewText(
+        "# Title #\n"
+        "Some **bold**, *it*, ~~gone~~ and `code`,\n"
+        "joined; snake_case stays.\n"
+        "\n"
+        "- one\n"
+        "  - [x] done\n"
+        "2) two\n"
+        "> said\n"
+        "---\n"
+        "```js\n"
+        "let a = 1;\n"
+        "```\n"
+        "| a | b |\n"
+        "|---|---|\n"
+        "See [docs](https://x.test/d) and <https://y.test>, \\*not italic\\*.",
+        &links
+    );
+    CHECK_STR(
+        t.text,
+        "Title\n"
+        "Some bold, it, gone and code, joined; snake_case stays.\n\n"
+        "\xE2\x80\xA2 one\n"
+        "    \xE2\x98\x91 done\n"
+        "2. two\n"
+        "\xE2\x96\x8E said\n\n"
+        "\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80"
+        "\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\n"
+        "let a = 1;\n"
+        "| a | b |\n"
+        "See docs and https://y.test, *not italic*."
+    );
+    REQUIRE(links.size() == 2);
+    CHECK_STR(links[0], "https://x.test/d");
+    CHECK_STR(links[1], "https://y.test");
+    // The style at a byte of the text.
+    const auto at = [&](std::string_view needle) {
+        const uint32_t off = uint32_t(t.text.find(needle));
+        for (const text::Span &sp : t.spans)
+            if (off >= sp.start && off < sp.end)
+                return sp.style;
+        return text::Style{};
+    };
+    CHECK(at("Title").weight == text::Weight::Bold);
+    CHECK(at("Title").size > at("Some").size);
+    CHECK(at("bold").weight == text::Weight::Bold);
+    CHECK(at("it,").italic);
+    CHECK(at("gone").strike);
+    CHECK(at("code,").mono);
+    CHECK(at("let a").mono);
+    CHECK_FALSE(at("snake").italic);
+    CHECK(at("docs").linkId == 1);
+    CHECK(at("https://y").linkId == 2);
+}
+
+TEST("rich: a Markdown preview shows its images under their lines, relative ones when local") {
+    Env        e(false);
+    // The text blocks of the open viewer, top to bottom.
+    const auto blocks = [&](ui::Popup *v) {
+        std::vector<std::string>        out;
+        std::function<void(ui::View *)> walk = [&](ui::View *n) {
+            if (n->role() == ui::Role::Text && n->accessibleName().size() > 12)
+                out.push_back(n->accessibleName());
+            for (size_t i = 0; i < n->childCount(); ++i)
+                walk(n->child(i));
+        };
+        walk(v);
+        return out;
+    };
+    const std::string md =
+        "before the picture\n\n![a cat](https://files.img.test/cat.png)\n\nafter it, and "
+        "![inline](https://files.img.test/i.png) stays a link\n```\n![in "
+        "code](https://x.test/c.png)\n"
+        "```\nthen a relative one\n\n![mira](avatars/mira.png)\n\nthe end of the file\n";
+    // A downloaded copy (no folder): the relative image stays text.
+    ui::Popup *v = showMarkdownViewer(*e.win, e.ctx, "pic.md", md, {});
+    pump(4);
+    std::vector<std::string> t = blocks(v);
+    // The lone picture and the inline one split the text; code keeps its own.
+    REQUIRE(t.size() == 3);
+    CHECK(t[0].find("before the picture") != std::string::npos);
+    CHECK(t[1].find("inline stays a link") != std::string::npos);
+    CHECK(t[2].find("![in code](https://x.test/c.png)") != std::string::npos);
+    CHECK(t[2].find("mira") != std::string::npos); // not found: a link in the text
+    v->close();
+    pump(2);
+    // A local file: its relative image is found next to it, and splits too.
+    v = showMarkdownViewer(*e.win, e.ctx, "pic.md", md, {}, MSGA_TEST_ASSETS);
+    pump(4);
+    t = blocks(v);
+    REQUIRE(t.size() == 4);
+    CHECK(t[2].find("mira") == std::string::npos);
+    CHECK(t[3].find("the end of the file") != std::string::npos);
+    v->close();
+    pump(2);
+}
+
+TEST("actions: a file card click downloads (Download tooltip), a Markdown one opens its preview") {
+    const std::string dir = tempDir("chips");
     {
-        Env           e(true);
-        const ConvRef general = e.conv("C0GENERAL");
-        Ts            ts      = 0;
-        std::string   path;
-        for (model::Message &m : e.store.conversation(general).messages)
-            for (model::File &f : m.extras().files)
-                if (f.name == "signups-week-37.csv") {
-                    ts     = m.ts;
-                    f.path = path = "https://files.csv.test/transcodes/signups.bin";
-                    f.original    = "https://files.csv.test/files/signups-week-37.csv";
-                }
-        REQUIRE(ts != 0);
-        e.list->showConversation(general);
-        pump(10);
-        auto             *hooks = app().platform().testHooks();
-        const std::string to    = file::join(dir, "saved.csv");
-        REQUIRE(hooks->fileDialogRespond({to}));
-        e.list->downloadFile(ts, path);
-        REQUIRE(until([&] { return model::jobs().count() == 1; }));
-        CHECK_STR(model::jobs().descriptions()[0], "Downloading signups-week-37.csv");
-        plat::FileDialogDesc d;
-        REQUIRE(hooks->lastFileDialog(&d));
-        CHECK_STR(d.suggestedName, "signups-week-37.csv");
-        CHECK_STR(d.initialDir, app().platform().standardDir(plat::StandardDir::Home));
+        Env               e(false);
+        const std::string md = file::join(dir, "notes.md");
+        REQUIRE(file::writeAtomic(md, "# Notes\n\n- first\n"));
+        const int64_t  t0 = base::nowSecs() - 3600;
+        model::Message m  = msg(e.store.findUser("U0MIRA"), t0, "files");
+        model::File    zip;
+        zip.id   = "FZIP";
+        zip.name = "archive.zip";
+        zip.mime = "application/zip";
+        zip.path = "https://files.csv.test/files/archive.zip";
+        model::File note;
+        note.id          = "FMD";
+        note.name        = "notes.md";
+        note.mime        = "text/markdown";
+        note.path        = md;
+        m.extras().files = {zip, note};
+        std::vector<model::Message> ms;
+        ms.push_back(std::move(m));
+        e.list->showConversation(addConv(e.store, std::move(ms)));
+        pump(8);
+        const Ts ts = t0 * 1000000;
+        // The ⋯ menu offers Preview for the Markdown file, not for the zip.
+        CHECK(menuLabels(e.list->fileMenuItems(ts, md)).rfind("Preview|", 0) == 0);
+        CHECK(menuLabels(e.list->fileMenuItems(ts, zip.path)).find("Preview") == std::string::npos);
+        // The zip: "Download archive.zip", and a click downloads it into
+        // Downloads (this one is missing on the server: it fails).
+        auto *zipChip = static_cast<ui::Clickable *>(findByTooltip(e.list, "Download archive.zip"));
+        REQUIRE(zipChip != nullptr);
+        auto &list = model::downloads();
+        for (const auto &it : std::vector(list.items()))
+            list.remove(it.id);
+        zipChip->onClick();
+        REQUIRE(list.items().size() == 1);
+        CHECK_STR(list.items()[0].name, "archive.zip");
+        CHECK(
+            str::startsWith(
+                list.items()[0].path, app().platform().standardDir(plat::StandardDir::Downloads)
+            )
+        );
         REQUIRE(until([&] { return model::jobs().count() == 0; }));
-        REQUIRE(e.backend.asked.size() == 1);
-        CHECK_STR(e.backend.asked[0].url, "https://files.csv.test/files/signups-week-37.csv");
-        std::string want, got;
-        REQUIRE(file::readAll(asset("files/signups-week-37.csv"), &want));
-        REQUIRE(file::readAll(to, &got));
-        CHECK(got == want);
-        // Cancelled: no job, no download.
-        REQUIRE(hooks->fileDialogRespond({}));
-        e.list->downloadFile(ts, path);
-        pump(6);
-        CHECK(model::jobs().count() == 0);
-        CHECK(e.backend.asked.size() == 1);
+        CHECK(list.items()[0].state == model::Downloads::State::Failed);
+        list.remove(list.items()[0].id);
+        // The Markdown file: "Preview notes.md", a click renders it.
+        auto *mdChip = static_cast<ui::Clickable *>(findByTooltip(e.list, "Preview notes.md"));
+        REQUIRE(mdChip != nullptr);
+        mdChip->onClick();
+        REQUIRE(until([&] { return e.win->topPopup() != nullptr; }));
+        ui::Popup *viewer = e.win->topPopup();
+        CHECK(findByTooltip(viewer, "Download") != nullptr);
+        viewer->close();
+        pump(2);
     }
     wipe(dir);
 }
@@ -2615,7 +2924,9 @@ TEST("loading: a thread shows the ring, not its root, until the replies are in")
     CHECK(e.list->state() == State::Loading);
     REQUIRE(e.backend.threads.size() == 1);
     model::Message reply = msg(e.mira, 2100, "reply");
+    const Ts       replyTs = reply.ts;
     reply.threadTs       = rootTs;
+    e.list->jumpTo(replyTs);
     std::vector<model::Message> replies;
     replies.push_back(std::move(reply));
     e.store.addPage(c, std::move(replies));
@@ -2628,6 +2939,56 @@ TEST("loading: a thread shows the ring, not its root, until the replies are in")
     for (const auto &it : e.list->items())
         messages += it.kind == Kind::Message;
     CHECK(messages == 2);
+    CHECK(e.list->flashing(replyTs));
+}
+
+TEST("loading: reopening a thread keeps its new jump through an earlier failure") {
+    using State = MessageList::State;
+    HoldEnv       e;
+    const ConvRef c     = e.conv("C2");
+    const Ts      root  = 2000 * 1000000LL;
+    const Ts      other = 2200 * 1000000LL;
+    e.list->showThread(c, root);
+    e.list->showThread(c, other);
+    e.list->showThread(c, root);
+    REQUIRE(e.backend.threads.size() == 3);
+    model::Message reply   = msg(e.mira, 2100, "reply without its parent");
+    const Ts       replyTs = reply.ts;
+    reply.threadTs         = root;
+    e.list->jumpTo(replyTs);
+    e.backend.threads[0](false, "thread_not_found");
+    e.backend.threads[1](false, "thread_not_found");
+    CHECK(e.list->state() == State::Loading);
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(reply));
+    e.store.addPage(c, std::move(replies));
+    e.backend.threads[2](true, {});
+    pump();
+    CHECK(e.list->state() == State::None);
+    CHECK(e.list->flashing(replyTs));
+}
+
+TEST("loading: a failed thread jump does not flash a reply that arrives later") {
+    using State = MessageList::State;
+    HoldEnv        e;
+    const ConvRef  c       = e.conv("C2");
+    const Ts       root    = 2000 * 1000000LL;
+    model::Message reply   = msg(e.mira, 2100, "late reply");
+    const Ts       replyTs = reply.ts;
+    reply.threadTs         = root;
+    e.list->showThread(c, root);
+    e.list->jumpTo(replyTs);
+    REQUIRE(e.backend.threads.size() == 1);
+    e.backend.threads[0](false, "thread_not_found");
+    CHECK(e.list->state() == State::Empty);
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(reply));
+    e.store.addPage(c, std::move(replies));
+    pump();
+    CHECK(e.list->state() == State::None);
+    CHECK_FALSE(e.list->flashing(replyTs));
+    e.list->jumpTo(replyTs);
+    CHECK(e.list->flashing(replyTs));
 }
 
 // ── Summarize down (the job and its dialog) ─────────────────────────────────
@@ -2961,6 +3322,13 @@ TEST("selection: a click copies inline code or a whole code block; a drag still 
     click(para->mapToWindow({o.x + 1, in.y})); // plain text: nothing
     CHECK_STR(clipboard(), "before");
     click(para->mapToWindow(in));
+    CHECK_STR(clipboard(), "npm i");
+    CHECK_FALSE(e.list->hasSelection());
+    // Clicking the right half of the last character still copies the whole inline code span.
+    const ui::PointF rightEdge = {o.x + boxes[0].x + boxes[0].w - 1, in.y};
+    CHECK(para->cursorAt(rightEdge) == uint8_t(plat::Cursor::Hand));
+    app().platform().setClipboardText("before");
+    click(para->mapToWindow(rightEdge));
     CHECK_STR(clipboard(), "npm i");
     CHECK_FALSE(e.list->hasSelection());
     // A code block: anywhere on its box, its padding too.
@@ -3746,9 +4114,19 @@ TEST("threads: inline, the reply bar opens the replies under the message, and cl
     pump(8);
     ui::View *row = e.row(root);
     REQUIRE(row != nullptr);
-    CHECK(findLeaf(row, "Reply to thread") != nullptr);
+    ui::View *footText = findLeaf(row, "Reply to thread");
+    REQUIRE(footText != nullptr && footText->parent() != nullptr);
     CHECK(findLeaf(row, "Close thread") != nullptr);
     CHECK(e.threads.empty()); // no panel
+    // Hovering FooterLink underlines via paint-time linkId without reshaping.
+    const size_t    builds0 = text::layoutBuilds();
+    const ui::RectF fr      = footText->parent()->windowRect();
+    auto           *h       = app().platform().testHooks();
+    h->injectPointerMove(e.win->native(), {fr.x + 8, fr.y + fr.h / 2});
+    pump(2);
+    h->injectPointerMove(e.win->native(), {fr.x + 8, fr.y - 20});
+    pump(2);
+    CHECK(text::layoutBuilds() == builds0);
     dump(e, "inline");
     e.list->replyBarClicked(root);
     pump(4);
@@ -4014,6 +4392,8 @@ TEST("audio: a remote clip downloads once into the audio cache as a job; one pla
     REQUIRE(until([&] { return audioState(player) == media::AudioPlayer::State::Error; }));
     CHECK_STR(player.status().error, "Download failed");
     file::remove(cached);
+    if (e.backend.asked.size() >= 2) // the second clip's copy too: the next run downloads again
+        file::remove(e.backend.asked[1].to);
 }
 
 TEST("audio: View transcript shows Slack's line; Transcribe with AI replaces it") {
@@ -4175,4 +4555,252 @@ TEST(
     e.ctx.window = nullptr; // the orphan path
     link->activate();       // openTranscript -> TranscriptDialog::open -> setText -> setBody
     e.ctx.window = e.win.get();
+}
+
+TEST("rich: hover and paint scaling benchmark on long messages") {
+    Env                         e(false);
+    std::string                 inlineBody;
+    for (int i = 0; i < 150; ++i)
+        inlineBody += "token `code_" + std::to_string(i) + "` <https://example.com/" +
+                      std::to_string(i) + "|link" + std::to_string(i) + "> ";
+    std::string codeBody = "```\n";
+    for (int i = 0; i < 900; ++i)
+        codeBody += "const int value_" + std::to_string(i) + " = computeSomething(arg1, arg2);\n";
+    codeBody += "```";
+    std::string                 longPara;
+    for (int i = 0; i < 60; ++i) {
+        longPara += "Line " + std::to_string(i) + " with some text `code` and <https://x.test/" +
+                    std::to_string(i) + "|ref>\n";
+        if (i % 15 == 14)
+            longPara += "\n";
+    }
+    const int64_t               t0 = base::nowSecs() - 3600;
+    std::vector<model::Message> ms;
+    ms.push_back(msg(0, t0, inlineBody.c_str()));
+    ms.push_back(msg(1, t0 + 10, codeBody.c_str()));
+    ms.push_back(msg(0, t0 + 20, longPara.c_str()));
+    const ConvRef c = addConv(e.store, std::move(ms));
+    e.list->showConversation(c);
+    pump(8);
+
+    auto *h = app().platform().testHooks();
+    auto damageArea = [&] {
+        long a = 0;
+        for (const plat::Rect &r : e.win->stats().lastDamage)
+            a += long(r.w) * r.h;
+        return a;
+    };
+
+    auto usNow = [] {
+        return std::chrono::duration<double, std::micro>(
+                   std::chrono::steady_clock::now().time_since_epoch()
+        )
+            .count();
+    };
+
+    // 1. Hover over the 50 KB code block (msg 1).
+    e.list->scrollToMessage((t0 + 10) * 1000000, false, false);
+    pump(6);
+    ui::View *codeRow = e.row((t0 + 10) * 1000000);
+    REQUIRE(codeRow != nullptr);
+    const ui::RectF cr = codeRow->windowRect();
+    const double    c0 = usNow();
+    for (int i = 0; i < 200; ++i) {
+        h->injectPointerMove(
+            e.win->native(), {cr.x + 80 + float(i % 120), cr.y + 40 + float(i % 200)}
+        );
+        app().pump(0);
+    }
+    const double codeHoverMs = (usNow() - c0) / 1000.0;
+
+    // 2. Hover across the paragraph with 150 inline code spans + links (msg 0).
+    e.list->scrollToMessage(t0 * 1000000, false, false);
+    pump(6);
+    ui::View *inlineRow = e.row(t0 * 1000000);
+    REQUIRE(inlineRow != nullptr);
+    const ui::RectF ir = inlineRow->windowRect();
+    const double    i0 = usNow();
+    for (int i = 0; i < 200; ++i) {
+        h->injectPointerMove(
+            e.win->native(), {ir.x + 70 + float((i * 19) % 500), ir.y + 30 + float((i * 7) % 300)}
+        );
+        app().pump(0);
+    }
+    const double inlineHoverMs = (usNow() - i0) / 1000.0;
+
+    // 3. Single link hover damage + viewsPainted on an in-view chunk of msg 2.
+    e.list->scrollToMessage((t0 + 20) * 1000000, false, false);
+    pump(6);
+    auto *longRow = static_cast<MessageRow *>(e.row((t0 + 20) * 1000000));
+    REQUIRE(longRow != nullptr && !longRow->selectionLabels().empty());
+    RichLabel *visRich = nullptr;
+    ui::PointF wp{}, plainWp{};
+    for (SelectableText *s : longRow->selectionLabels()) {
+        auto *rl = static_cast<RichLabel *>(&s->textView());
+        if (!rl->textLayout())
+            continue;
+        const size_t off = rl->text().find("ref");
+        if (off == std::string::npos)
+            continue;
+        const ui::RectF  caret = rl->textLayout()->caretRect(uint32_t(off + 1));
+        const ui::PointF orig  = rl->textOrigin();
+        const ui::PointF cand  = rl->mapToWindow({orig.x + caret.x + 2, orig.y + caret.y + caret.h / 2});
+        const ui::RectF  vr    = rl->windowRect();
+        if (vr.h > 20 && vr.contains(cand) && cand.y > 40 && cand.y < 520) {
+            visRich = rl;
+            wp      = cand;
+            plainWp = rl->mapToWindow({orig.x + 1, orig.y + caret.y + caret.h / 2});
+            break;
+        }
+    }
+    REQUIRE(visRich != nullptr);
+    h->injectPointerMove(e.win->native(), {plainWp.x, plainWp.y});
+    pump(4);
+    const int fBefore = e.win->stats().frames;
+    h->injectPointerMove(e.win->native(), {wp.x, wp.y});
+    pump(2);
+    CHECK(e.win->stats().frames > fBefore);
+    const long   linkDamage   = damageArea();
+    const int    linkViews    = e.win->stats().viewsPainted;
+    const size_t nSplitLabels = longRow->selectionLabels().size();
+
+    // 4. Full repaint timing of the long message view.
+    const double p0 = usNow();
+    for (int i = 0; i < 20; ++i) {
+        e.win->damageAll();
+        pump(1);
+    }
+    const double paint20Ms = (usNow() - p0) / 1000.0;
+
+    std::printf(
+        "  PERF long-msg: inline200=%.2fms code200=%.2fms linkDmg=%ld linkViews=%d splitLabels=%zu "
+        "paint20=%.2fms\n",
+        inlineHoverMs,
+        codeHoverMs,
+        linkDamage,
+        linkViews,
+        nSplitLabels,
+        paint20Ms
+    );
+    CHECK(nSplitLabels > 1);
+    CHECK(linkDamage > 0 && linkDamage < 25000);
+#ifdef NDEBUG
+    CHECK(inlineHoverMs < 500.0);
+#else
+    CHECK(inlineHoverMs < 2000.0);
+#endif
+}
+
+TEST("rich: long paragraphs split cleanly while keeping selection text exact and UI_VERIFY clean") {
+    Env e(false);
+    e.win->setVerify(true);
+    std::string raw = "*Bold start ";
+    std::string expected = "Bold start ";
+    for (int i = 0; i < 48; ++i) {
+        if (i == 15) {
+            raw += "\nline 15 <https://x.test/nl|\nleading-newline-link>";
+            expected += "\nline 15 \nleading-newline-link";
+        } else if (i > 0) {
+            raw += "\nline " + std::to_string(i) + " `cmd" + std::to_string(i) + "` <https://x.test/" +
+                   std::to_string(i) + "|lbl>";
+            expected += "\nline " + std::to_string(i) + " cmd" + std::to_string(i) + " lbl";
+        } else {
+            raw += "line 0*\n*continued*";
+            expected += "line 0\ncontinued";
+        }
+        if (i < 47 && i % 16 == 15) {
+            raw += "\n\n";
+            expected += "\n\n";
+        }
+    }
+    model::Message m = msg(0, base::nowSecs() - 600, raw.c_str());
+    m.edited         = true;
+    expected += " (edited)";
+    const Ts                    ts = m.ts;
+    std::vector<model::Message> ms;
+    ms.push_back(std::move(m));
+    e.list->showConversation(addConv(e.store, std::move(ms)));
+    pump(8);
+
+    auto *row = static_cast<MessageRow *>(e.row(ts));
+    REQUIRE(row != nullptr);
+    CHECK(row->selectionLabels().size() > 1);
+
+    // Select from very top-left of first chunk to bottom-right of last chunk
+    // after scrolling to bottom; selectableTexts()/selectedText() must match
+    // the exact expected string.
+    const std::vector<std::string> parts =
+        selectableTexts(e.ctx, *e.store.findMessage(e.list->conversation(), ts));
+    std::string joined;
+    bool        keptLeadingNewlineLink = false;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i)
+            joined += '\n';
+        joined += parts[i];
+        if (parts[i].find("line 15 \nleading-newline-link") != std::string::npos)
+            keptLeadingNewlineLink = true;
+    }
+    CHECK(keptLeadingNewlineLink);
+    CHECK_STR(joined, expected);
+
+    // Hover across visible chunks under UI_VERIFY=1: 0 pixel mismatches.
+    auto *h = app().platform().testHooks();
+    for (SelectableText *s : row->selectionLabels()) {
+        const ui::RectF vr = s->textView().windowRect();
+        if (vr.h <= 0 || vr.y + 8 < 0 || vr.y + 8 > 560)
+            continue;
+        h->injectPointerMove(e.win->native(), {vr.x + 12, vr.y + 8});
+        pump(2);
+        h->injectPointerMove(e.win->native(), {vr.x + 120, vr.y + 8});
+        pump(2);
+    }
+    CHECK(e.win->stats().verifyMismatches == 0);
+}
+
+TEST("image: animated emoji in tall RichLabel damages only emoji rects and stops off-screen") {
+    Env e(false);
+    e.images.setAnimateEmoji(true);
+    auto *sv = e.win->root().add<ui::ScrollView>();
+    sv->style().size(400, 180).alignSelf(ui::Align::Start);
+    sv->setClipChildren(true);
+    auto *lbl = sv->content()->add<RichLabel>(e.ctx, nullptr);
+    text::AttributedText t;
+    text::Style          plain = ui::font(ui::Font::Body, ui::C::Text);
+    text::Style          box   = plain;
+    box.inlineBoxId            = 1;
+    box.boxWidth = box.boxHeight = 24;
+    t.append(":confetti:", box);
+    for (int i = 0; i < 20; ++i)
+        t.append("\nFiller line " + std::to_string(i), plain);
+    lbl->setContent(std::move(t), {}, {asset("gifs/party-confetti.gif")});
+    pump(4);
+    REQUIRE(until([&] { return e.images.pending() == 0; }));
+    pump(4);
+
+    // Wait for at least one animated frame tick; damage must be tiny compared
+    // to the tall label.
+    const long labelArea = long(lbl->width()) * long(lbl->height());
+    const bool ticked    = until(
+        [&] {
+            const int f0 = e.win->stats().frames;
+            app().pump(25);
+            return e.win->stats().frames > f0;
+        },
+        1500
+    );
+    CHECK(ticked);
+    long animDmg = 0;
+    for (const plat::Rect &r : e.win->stats().lastDamage)
+        animDmg += long(r.w) * r.h;
+    CHECK(animDmg > 0 && animDmg < labelArea / 4);
+
+    // Scroll the animated emoji off-screen: timer fires at most once for the
+    // already-pending tick, produces empty clipped damage, and then stays idle.
+    sv->scrollTo(300);
+    pump(4);
+    app().pump(200);
+    const int settled = e.win->stats().frames;
+    app().pump(150);
+    app().pump(150);
+    CHECK(e.win->stats().frames == settled);
 }

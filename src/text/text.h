@@ -75,9 +75,11 @@ struct InlineBox {
 };
 
 struct HitResult {
-    uint32_t offset = 0;     // nearest caret position (byte offset)
-    uint32_t linkId = 0;     // link under the point, 0 if none
-    bool     inside = false; // the point is over glyphs, not margin
+    uint32_t offset   = 0;     // nearest caret position (byte offset)
+    uint32_t linkId   = 0;     // link under the point, 0 if none
+    uint32_t charByte = 0;     // start byte of the hit grapheme (valid when inside)
+    bool     inside   = false; // the point is over glyphs, not margin
+    bool     mono     = false; // inside a mono (inline code) span
 };
 
 class Layout {

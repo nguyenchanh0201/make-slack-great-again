@@ -39,6 +39,7 @@ constexpr int64_t kUnreadResyncGapMs     = 2 * 60'000;
 constexpr int64_t kUnreadFullResyncGapMs = 10 * 60'000;
 constexpr size_t  kUnreadResyncTop       = 24;
 constexpr int64_t kReestablishGapMs      = 60'000;
+constexpr int64_t kBackfillGapMs         = 30'000; // a flapping link's open-chat backfills
 constexpr int64_t kContentionNoticeGap   = 5 * 60'000;
 constexpr int     kRefreshCheckMs        = 60'000;
 constexpr int64_t kRefreshAheadSecs      = 3600;
@@ -80,6 +81,7 @@ struct SlackBackend::Live {
     std::shared_ptr<SocketMode> socket;
     uint32_t                    sink       = 0;
     int64_t                     lastReload = -1, lastResync = -1, lastReestablish = -1;
+    int64_t                     lastBackfill   = -1;
     int64_t                     lastFullResync = -1;
     int64_t                     lastContention = -1;
     plat::TimerId               groupsTimer    = 0;
@@ -106,11 +108,16 @@ struct SlackBackend::Live {
     void onContended();
 
     // ── resyncUnreads ───────────────────────────────────────────────────────
-    int                                                      resyncInFlight = 0;
-    std::vector<std::pair<std::string, model::Conversation>> patches;
-    plat::TimerId                                            patchTimer = 0;
-    void                                                     resyncUnreads();
-    void                                                     applyPatches();
+    struct Patch {
+        std::string                id;
+        readstate::Observation     read;
+        readstate::DispatchContext context;
+    };
+    int                resyncInFlight = 0;
+    std::vector<Patch> patches;
+    plat::TimerId      patchTimer = 0;
+    void               resyncUnreads();
+    void               applyPatches();
 
     // ── The presence link ───────────────────────────────────────────────────
     std::unique_ptr<RtmPresence> rtm;
@@ -130,7 +137,8 @@ struct SlackBackend::Live {
 SlackBackend::Live::Live(SlackBackend &b) : b(b), s(b.store()) {
     speed = testSpeedup();
     // The presence link exists only for a session token (rtm.connect refuses
-    // granular OAuth ones); idle until a mode is set.
+    // granular OAuth ones). It is held in every mode: its events are this
+    // workspace's live delivery (the modes only gate tickles).
     if (b._creds.sessionAuth()) {
         rtm = std::make_unique<RtmPresence>(
             b._app,
@@ -151,6 +159,21 @@ SlackBackend::Live::Live(SlackBackend &b) : b(b), s(b.store()) {
                 this->b.refreshSelfPresence(nullptr);
             });
         };
+        // The workspace's own socket: every event is ours (ours = true).
+        // Unverified: Enterprise Grid / Slack Connect frames about another
+        // workspace's conversations. A frame without a type (a reply ack:
+        // {"ok":true,"reply_to":…}) is no event.
+        rtm->onEvent = [this](const json::Value &ev) {
+            if (!this->b._authLost && !ev["type"].str().empty())
+                apply(ev, true);
+        };
+        // The first hello is the start (connect() loads everything); a later
+        // one follows a gap Slack won't replay.
+        rtm->onHello = [this](bool gap) {
+            if (gap)
+                onReconnected();
+        };
+        later(0, [this] { rtm->start(); }); // once the backend is fully built
     }
     // Proactive refresh: a periodic wall-clock check (a timer that long would
     // sleep through a suspend), retrying transient failures by itself. The
@@ -188,7 +211,9 @@ void SlackBackend::setRealtime(std::shared_ptr<SocketMode> socket) {
 }
 
 bool SlackBackend::hasRealtimePush() const {
-    return _live->socket != nullptr;
+    // The RTM link only once it said hello: refused, reconnecting or not yet
+    // greeted, polling stands in.
+    return _live->socket != nullptr || (_live->rtm && _live->rtm->live());
 }
 
 void SlackBackend::Live::attach(std::shared_ptr<SocketMode> sock) {
@@ -216,15 +241,19 @@ void SlackBackend::realtimeTick() {
 }
 
 void SlackBackend::realtimeMissed() {
-    Live &l = *_live;
+    Live      &l   = *_live;
     // Throttled: a persistently sick socket would otherwise reconnect on
     // every poll, each one a conversations.list reload (the 429 storm).
-    if (!l.socket || !l.due(l.lastReestablish, kReestablishGapMs))
+    const bool rtm = l.rtm && l.rtm->live();
+    if ((!l.socket && !rtm) || !l.due(l.lastReestablish, kReestablishGapMs))
         return;
     LOG_WARN(
         "slack", "%s: realtime missed messages — re-establishing socket", _creds.teamId.c_str()
     );
-    l.socket->reconnectNow();
+    if (l.socket)
+        l.socket->reconnectNow();
+    else
+        l.rtm->reconnectNow();
 }
 
 // The socket is the app's, shared by every workspace: an event is ours when
@@ -263,17 +292,10 @@ void SlackBackend::Live::apply(const json::Value &ev, bool ours) {
     }
     if (type == "channel_marked" || type == "group_marked" || type == "im_marked" ||
         type == "mpim_marked") {
-        const ConvRef c = s.findConversation(ev["channel"].str());
-        if (c == kNoConv)
-            return;
-        const Ts       ts       = model::parseTs(ev["ts"].str());
-        const uint32_t unread   = uint32_t(ev["unread_count_display"].integer());
-        const uint32_t mentions = uint32_t(ev["mention_count_display"].integer());
-        s.updateConversation(c, [&](model::Conversation &x) {
-            x.lastRead = ts;
-            x.unread   = unread;
-            x.mentions = mentions;
-        });
+        b.applyMarkedEvent(
+            std::string(ev["channel"].str()),
+            mapjson::conversationReadObservation(ev, readstate::Source::Marked)
+        );
         return;
     }
     if (type == "presence_change" || type == "dnd_updated_user") {
@@ -444,7 +466,8 @@ void SlackBackend::Live::onMessage(const json::Value &ev, bool ours) {
     }
     if (sub == "message_changed" || sub == "message_replied") {
         // Only a message we hold changes: anything else isn't worth mapping.
-        if (c == kNoConv || !s.findMessage(c, model::parseTs(ev["message"]["ts"].str())))
+        const Ts ts = model::parseTs(ev["message"]["ts"].str());
+        if (c == kNoConv || (!s.findMessage(c, ts) && !s.threadRoot(c, ts)))
             return;
         // The new shape of a message we may hold: replace what the server
         // says, keep where it sits and what only we know.
@@ -550,7 +573,8 @@ void SlackBackend::Live::onReconnected() {
     // can't (it reports no unread counts).
     if (due(lastReload, kReconnectReloadGapMs))
         b.reloadConversations();
-    b.backfillOpen();
+    if (due(lastBackfill, kBackfillGapMs))
+        b.backfillOpen();
     resyncUnreads();
 }
 
@@ -601,13 +625,13 @@ void SlackBackend::Live::resyncUnreads() {
     resyncInFlight = int(ids.size());
     LOG_INFO("slack", "resyncUnreads: recovering unread for %zu DMs/MPDMs", ids.size());
     for (const std::string &id : ids)
-        b.sweepInfo(id, [this, id](model::Conversation *info) {
+        b.sweepInfo(id, [this, id](const readstate::ConversationObservation *obs) {
             if (resyncInFlight > 0)
                 --resyncInFlight;
-            if (!info)
+            if (!obs)
                 return;
             // Batched: one Store update per burst of answers.
-            patches.emplace_back(id, std::move(*info));
+            patches.push_back({id, obs->read, obs->context});
             if (!patchTimer)
                 patchTimer = b._app.addTimer(kUnreadPatchMs, false, [this] {
                     patchTimer = 0;
@@ -617,21 +641,11 @@ void SlackBackend::Live::resyncUnreads() {
 }
 
 void SlackBackend::Live::applyPatches() {
-    for (const auto &[id, info] : patches) {
-        const ConvRef r = s.findConversation(id);
+    for (const Patch &p : patches) {
+        const ConvRef r = s.findConversation(p.id);
         if (r == kNoConv)
             continue;
-        const model::Conversation &c = s.conversation(r);
-        // For a DM every unread is a red-badge mention.
-        if (info.lastRead <= c.lastRead && info.latest <= c.latest && info.unread <= c.unread &&
-            info.unread <= c.mentions)
-            continue;
-        s.updateConversation(r, [&info](model::Conversation &x) {
-            x.lastRead = std::max(x.lastRead, info.lastRead);
-            x.latest   = std::max(x.latest, info.latest);
-            x.unread   = std::max(x.unread, info.unread);
-            x.mentions = std::max(x.mentions, info.unread);
-        });
+        b.applyReadObservation(r, p.read, p.context);
     }
     patches.clear();
 }
@@ -645,6 +659,10 @@ void SlackBackend::setPresenceMode(PresenceMode mode) {
 
 model::Backend::PresenceLink SlackBackend::presenceLink() const {
     return _live->rtm ? _live->rtm->state() : PresenceLink::Off;
+}
+
+bool SlackBackend::holdsPresenceLink() const {
+    return _live->rtm != nullptr;
 }
 
 RtmPresence *SlackBackend::presenceLinkForTest() const {

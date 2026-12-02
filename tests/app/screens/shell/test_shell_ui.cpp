@@ -4,6 +4,7 @@
 #include "app/fake/fake_backend.h"
 #include "app/i18n/languages.h"
 #include "base/i18n.h"
+#include "app/model/downloads.h"
 #include "app/model/jobs.h"
 #include "app/mrkdwn/emoji.h"
 #include "app/spell/spell.h"
@@ -151,6 +152,13 @@ struct Fake : fake::FakeBackend {
 
     // The presence link, as a Slack session workspace reports it.
     PresenceLink presenceLink() const override { return link; }
+    bool         holdsPresenceLink() const override { return holds; }
+    SelfPresence selfPresence() const override {
+        SelfPresence p = fake::FakeBackend::selfPresence();
+        p.active       = p.active || selfActive;
+        return p;
+    }
+    bool         holds = false, selfActive = false;
     void         setPresenceMode(PresenceMode m) override { mode = m; }
     void         noteUserActivity() override { ++activity; }
     PresenceLink link     = PresenceLink::Off;
@@ -300,6 +308,217 @@ TEST("sidebar: bot DMs live under Agents & apps, which Settings can hide") {
     );
 }
 
+TEST("sidebar: a DM or app row's close button hides it; channels have none") {
+    Harness       h;
+    const ConvRef jonas = h.conv("D0JONAS");
+    CHECK_FALSE(h.sidebar().closeRow(h.conv("C0RANDOM"))); // leaving a channel is the menu's
+    CHECK(h.store.conversation(h.conv("C0RANDOM")).member);
+    REQUIRE(h.sidebar().closeRow(jonas));
+    pump();
+    CHECK_FALSE(h.store.conversation(jonas).member);
+    CHECK_FALSE(h.sidebar().rowState(jonas).exists);
+    Conversation c;
+    c.id     = "D0BOT";
+    c.kind   = ConvKind::Dm;
+    c.dmUser = h.store.findUser("U0DEPLOY");
+    h.store.addConversation(std::move(c));
+    h.sidebar().rebuild();
+    const ConvRef bot = h.conv("D0BOT");
+    REQUIRE(h.sidebar().closeRow(bot));
+    pump();
+    CHECK_FALSE(h.sidebar().rowState(bot).exists);
+}
+
+TEST("sidebar: a closed DM that opens again comes back at the top of its section") {
+    Harness    h;
+    const auto firstDm = [&] {
+        for (ConvRef c : h.sidebar().order())
+            if (h.store.conversation(c).isDirect())
+                return c;
+        return kNoConv;
+    };
+    // The fixture's DMs, last of them first to come back.
+    std::vector<ConvRef> dms;
+    for (ConvRef c : h.sidebar().order())
+        if (h.store.conversation(c).isDirect())
+            dms.push_back(c);
+    REQUIRE(dms.size() >= 2);
+    const ConvRef last = dms.back();
+    CHECK(firstDm() != last);
+    REQUIRE(h.sidebar().closeRow(last));
+    pump();
+    CHECK_FALSE(h.sidebar().rowState(last).exists);
+    h.store.updateConversation(last, [](Conversation &c) { c.member = true; }); // conversations.open
+    h.sidebar().select(last); // and opened
+    pump();
+    CHECK(firstDm() == last);
+    // Open again after another one comes back: the latest is on top.
+    const ConvRef other = dms.front();
+    REQUIRE(h.sidebar().closeRow(other));
+    pump();
+    h.store.updateConversation(other, [](Conversation &c) { c.member = true; });
+    h.sidebar().select(other);
+    pump();
+    CHECK(firstDm() == other);
+}
+
+TEST("sidebar: direct messages are most recent first by default") {
+    Harness              h;
+    std::vector<ConvRef> dms;
+    for (ConvRef c : h.sidebar().order())
+        if (h.store.conversation(c).isDirect() && !h.store.conversation(c).starred)
+            dms.push_back(c);
+    REQUIRE(dms.size() >= 2);
+    const ConvRef last = dms.back(); // a message now: to the top
+    h.store.updateConversation(last, [](Conversation &c) { c.latest = c.lastRead = 1LL << 60; });
+    pump();
+    for (ConvRef c : h.sidebar().order())
+        if (h.store.conversation(c).isDirect() && !h.store.conversation(c).starred) {
+            CHECK(c == last);
+            break;
+        }
+}
+
+TEST("sidebar: a conversation with a draft shows a pen with its text, not the open one") {
+    Harness h;
+    ConvRef dm = kNoConv;
+    for (ConvRef c : h.sidebar().order())
+        if (h.store.conversation(c).isDirect() && c != h.sidebar().selected())
+            dm = c;
+    REQUIRE(dm != kNoConv);
+    CHECK_STR(h.sidebar().rowState(dm).draft, "");
+    h.store.setDraft(dm, 0, "<p>see you\nat 4</p>", {});
+    pump();
+    CHECK_STR(h.sidebar().rowState(dm).draft, "Draft “see you at 4”");
+    h.sidebar().select(dm); // open: the composer has it
+    pump();
+    CHECK_STR(h.sidebar().rowState(dm).draft, "");
+}
+
+TEST("sidebar: a DM closed here stays closed until a newer message, across restarts") {
+    Harness              h;
+    std::vector<ConvRef> dms;
+    for (ConvRef c : h.sidebar().order())
+        if (h.store.conversation(c).isDirect() && c != h.sidebar().selected())
+            dms.push_back(c);
+    REQUIRE(!dms.empty());
+    const ConvRef      dm = dms.back();
+    const std::string &id = h.store.conversation(dm).id;
+    REQUIRE(h.sidebar().closeRow(dm));
+    pump();
+    CHECK(h.sidebar().closed().count(id));
+    // A roster reload lists it open again: still hidden.
+    h.store.updateConversation(dm, [](Conversation &c) { c.member = true; });
+    pump();
+    CHECK_FALSE(h.sidebar().rowState(dm).exists);
+    // Restarted: the stamp comes back from the settings.
+    const shell::Sidebar::VisitStamps saved = h.sidebar().closed();
+    h.sidebar().setClosed({});
+    pump();
+    CHECK(h.sidebar().rowState(dm).exists);
+    h.sidebar().setClosed(saved);
+    pump();
+    CHECK_FALSE(h.sidebar().rowState(dm).exists);
+    // A message after the close brings it back (and drops the stamp).
+    h.store.updateConversation(dm, [&](Conversation &c) {
+        c.latest = (h.backend.nowSecs() + 60) * 1000000;
+        c.unread = 1;
+    });
+    pump();
+    CHECK(h.sidebar().rowState(dm).exists);
+    CHECK_FALSE(h.sidebar().closed().count(id));
+}
+
+TEST("sidebar: a closed DM or app opened from elsewhere is listed again, and stays") {
+    Harness      h;
+    Conversation c; // an app's DM, as found in search or the switcher
+    c.id     = "D0BOT";
+    c.kind   = ConvKind::Dm;
+    c.dmUser = h.store.findUser("U0DEPLOY");
+    h.store.addConversation(std::move(c));
+    h.sidebar().rebuild();
+    const ConvRef bot = h.conv("D0BOT");
+    REQUIRE(h.sidebar().closeRow(bot));
+    pump();
+    REQUIRE(!h.sidebar().rowState(bot).exists);
+    h.sh->open(bot);
+    pump();
+    CHECK(h.sidebar().rowState(bot).exists); // at once, while it reopens
+    for (int i = 0; i < 100 && !h.store.conversation(bot).member; ++i)
+        app().pump(5);
+    CHECK(h.store.conversation(bot).member); // conversations.open
+    h.sh->open(h.conv("C0DESIGN"));          // left: still listed
+    pump();
+    CHECK(h.sidebar().rowState(bot).exists);
+}
+
+TEST("sidebar: a closed group DM opened from elsewhere is reopened and stays listed") {
+    Harness       h;
+    const ConvRef trio = h.conv("G0TRIO");
+    REQUIRE(trio != kNoConv);
+    REQUIRE(h.sidebar().rowState(trio).exists);
+    REQUIRE(h.sidebar().closeRow(trio));
+    pump();
+    REQUIRE(!h.sidebar().rowState(trio).exists);
+    h.sh->open(trio); // from search
+    pump();
+    CHECK(h.sidebar().rowState(trio).exists);
+    for (int i = 0; i < 100 && !h.store.conversation(trio).member; ++i)
+        app().pump(5);
+    CHECK(h.store.conversation(trio).member); // Backend::reopen
+    h.sh->open(h.conv("C0DESIGN"));
+    pump();
+    CHECK(h.sidebar().rowState(trio).exists);
+}
+
+TEST("sidebar: a reopened DM leads its section across a restart") {
+    Harness              h;
+    std::vector<ConvRef> dms;
+    for (ConvRef c : h.sidebar().order())
+        if (h.store.conversation(c).kind == ConvKind::Dm && !h.store.conversation(c).starred &&
+            c != h.sidebar().selected())
+            dms.push_back(c);
+    REQUIRE(dms.size() >= 2);
+    const auto firstDm = [&] {
+        for (ConvRef c : h.sidebar().order())
+            if (h.store.conversation(c).kind == ConvKind::Dm && !h.store.conversation(c).starred)
+                return c;
+        return kNoConv;
+    };
+    const ConvRef last = dms.back();
+    REQUIRE(firstDm() != last);
+    REQUIRE(h.sidebar().closeRow(last));
+    pump();
+    h.store.updateConversation(last, [](Conversation &c) { c.member = true; });
+    h.sidebar().select(last);
+    pump();
+    REQUIRE(firstDm() == last);
+    const shell::Sidebar::VisitStamps saved = h.sidebar().reopened();
+    CHECK(saved.count(h.store.conversation(last).id));
+    // A restart without the stamps: back to its place; with them: on top.
+    h.sidebar().setReopened({});
+    pump();
+    CHECK(firstDm() != last);
+    h.sidebar().setReopened(saved);
+    pump();
+    CHECK(firstDm() == last);
+}
+
+TEST("sidebar: a DM's status emoji shows the status when hovered") {
+    Harness       h;
+    const ConvRef dm   = h.conv("D0MIRA");
+    model::User  &mira = h.store.user(h.store.findUser("U0MIRA"));
+    mira.statusEmoji   = "palm_tree";
+    mira.statusText    = "On vacation";
+    h.sidebar().rebuild();
+    pump();
+    CHECK_STR(h.sidebar().rowState(dm).status, "On vacation");
+    mira.statusText = ""; // no text: the emoji's name
+    h.sidebar().rebuild();
+    pump();
+    CHECK_STR(h.sidebar().rowState(dm).status, ":palm_tree:");
+}
+
 TEST("sidebar: a DM whose peer was deactivated is not listed") {
     Harness    h;
     // A reinstalled app leaves its old, deactivated bot users behind, each
@@ -392,6 +611,23 @@ TEST("sidebar footer: the presence tooltip says what the presence link is doing"
         tip(PresenceLink::Unavailable),
         "Visible \xE2\x80\x94 but you appear away while no official Slack app is connected. "
         "MSGA can't hold your presence on this workspace."
+    );
+    // Shown active: a workspace holding the link (session) says it may keep
+    // you active with presence Off or Idle; one without (OAuth) doesn't.
+    h.backend.selfActive        = true;
+    const std::string automatic = "Visible \xE2\x80\x94 using automatic presence. Click to "
+                                  "appear hidden.";
+    CHECK_STR(tip(PresenceLink::Off), automatic);
+    CHECK_STR(tip(PresenceLink::Idle), automatic);
+    h.backend.holds             = true;
+    const std::string mayActive = "Visible \xE2\x80\x94 MSGA isn't signalling activity, but "
+                                  "Slack may still show you active while MSGA runs. Click to "
+                                  "appear hidden.";
+    CHECK_STR(tip(PresenceLink::Off), mayActive);
+    CHECK_STR(tip(PresenceLink::Idle), mayActive);
+    CHECK_STR(
+        tip(PresenceLink::Active),
+        "Visible \xE2\x80\x94 MSGA keeps you active. Click to appear hidden."
     );
 }
 
@@ -537,6 +773,15 @@ TEST("profile dialog: shows my profile and saves only a change") {
 }
 
 // ── Header and tabs ─────────────────────────────────────────────────────────
+
+TEST("header row: the conversation header sits in the message pane") {
+    Harness            h; // #design open
+    shell::ConvHeader &hd = h.sh->header();
+    CHECK(hd.parent() == h.sh->tabs().parent()); // the main pane, on every platform
+    CHECK_STR(hd.title()->text(), "#design");
+    const ui::RectF bar = h.sh->searchBar()->windowRect();
+    CHECK(hd.windowRect().y >= bar.y + bar.h); // under the title strip
+}
 
 TEST("header: channel members and star, a DM's avatar, huddles only where the service has them") {
     Harness            h;
@@ -868,6 +1113,89 @@ ui::View *findView(ui::View *v, const std::function<bool(ui::View *)> &match) {
 }
 } // namespace
 
+TEST("downloads: the tray shows progress, then Show in Finder, and goes when dismissed") {
+    Harness h;
+    auto   &list = model::downloads();
+    for (const auto &it : std::vector(list.items()))
+        list.remove(it.id);
+    const std::string dir  = app().platform().standardDir(plat::StandardDir::Downloads);
+    const std::string path = file::join(dir, "report.pdf");
+    REQUIRE(file::writeAtomic(path, "%PDF"));
+    const auto label = [&](std::string_view needle) {
+        ui::Popup *tray = h.win->topPopup();
+        return tray ? findView(
+                          tray,
+                          [&](ui::View *v) {
+                              return v->accessibleName().find(needle) != std::string::npos;
+                          }
+                      )
+                    : nullptr;
+    };
+    const int id = list.begin("report.pdf", path);
+    pump();
+    REQUIRE(h.win->topPopup() != nullptr); // non-modal, bottom right
+    CHECK_FALSE(h.win->topPopup()->modal());
+    CHECK(label("report.pdf") != nullptr);
+    CHECK(label("Downloading") != nullptr);
+    list.progress(id, 1024 * 1024, 4 * 1024 * 1024);
+    pump();
+    CHECK(label(" of ") != nullptr);
+    list.finish(id, true);
+    pump();
+    CHECK(label(" of ") == nullptr);
+    ui::View *showLabel = findView(h.win->topPopup(), [](ui::View *v) {
+        return v->accessibleName() == "Show in Finder" || v->accessibleName() == "Show in folder";
+    });
+    REQUIRE(showLabel != nullptr);
+    CHECK(label("Open") != nullptr);
+    static_cast<ui::Clickable *>(showLabel->parent())->onClick(); // the text action
+
+    std::string url;
+    REQUIRE(app().platform().testHooks()->lastOpenedUrl(&url));
+    CHECK(str::startsWith(url, "file://") && url.find("downloads") != std::string::npos);
+    // Another one, paused and resumed (from the start), then cancelled.
+    const std::string src = file::join(dir, "src.bin");
+    REQUIRE(file::writeAtomic(src, std::string(2048, 'x')));
+    const std::string to = file::join(dir, "copy.bin");
+    file::remove(to);
+    const int run = list.begin("copy.bin", to, "Binary", src);
+    list.progress(run, 512, 2048);
+    pump();
+    const auto clickText = [&](std::string_view text) {
+        ui::View *l =
+            findView(h.win->topPopup(), [&](ui::View *v) { return v->accessibleName() == text; });
+        REQUIRE(l != nullptr);
+        static_cast<ui::Clickable *>(l->parent())->onClick();
+        pump();
+    };
+    clickText("Pause");
+    CHECK(list.find(run)->state == model::Downloads::State::Paused);
+    CHECK(label("Paused") != nullptr);
+    CHECK(label("Resume") != nullptr);
+    clickText("Resume"); // fetched again: here a local copy
+    for (int i = 0; i < 200 && list.find(run)->state == model::Downloads::State::Running; ++i)
+        app().pump(5);
+    CHECK(list.find(run)->state == model::Downloads::State::Done);
+    CHECK(file::size(to) == 2048);
+    const int gone = list.begin("gone.bin", file::join(dir, "gone.bin"), "", src);
+    pump();
+    REQUIRE(label("gone.bin") != nullptr);
+    clickText("Cancel");
+    CHECK(list.find(gone) == nullptr);
+    list.remove(run);
+    file::remove(src);
+    file::remove(to);
+    pump();
+    // ×: the card goes, and with the last one the tray.
+    auto *x = findView(h.win->topPopup(), [](ui::View *v) { return v->tooltip() == "Dismiss"; });
+    REQUIRE(x != nullptr);
+    static_cast<ui::Clickable *>(x)->onClick();
+    pump();
+    CHECK(list.items().empty());
+    CHECK(h.win->topPopup() == nullptr);
+    file::remove(path);
+}
+
 TEST("schedule send: the date-time picker, an hour out; a thread reply stays in its thread") {
     Harness       h;
     const ConvRef design = h.conv("C0DESIGN");
@@ -1135,6 +1463,112 @@ TEST("composer: the toolbar types the formatting markers; the send button lights
     CHECK_STR(e.text(), "> ");
     e.clear();
     CHECK(c.sendButton()->tint() == ui::C::DropArrow);
+}
+
+TEST("composer: active IME text enables explicit send and is included exactly once") {
+    Harness h;
+    auto   &c = h.composer();
+    auto   &e = c.edit();
+    e.focus();
+    const ConvRef design = h.conv("C0DESIGN");
+    const size_t  before = h.store.conversation(design).messages.size();
+    plat::Event   raw{
+        .type               = plat::EventType::TextPreedit,
+        .text               = "cccc",
+        .preeditCursorBegin = 4,
+        .preeditCursorEnd   = 4
+    };
+    raw.textReplacement = plat::TextRange{0, 0};
+    ui::Event event{ui::EventType::TextPreedit};
+    event.raw = &raw;
+    e.onEvent(event);
+    pump();
+    CHECK_STR(e.text(), "");
+    CHECK(c.sendButton()->tint() == ui::C::AccentText);
+    CHECK(h.store.conversation(design).messages.size() == before);
+    CHECK(c.send());
+    CHECK(h.store.conversation(design).messages.size() == before + 1);
+    CHECK_STR(h.store.conversation(design).messages.back().text, "cccc");
+    CHECK(e.empty());
+    CHECK(!e.composition());
+    CHECK(c.sendButton()->tint() == ui::C::DropArrow);
+}
+
+TEST("composer: scheduling finalizes pending IME text before opening the picker") {
+    Harness h;
+    auto   &c = h.composer();
+    auto   &e = c.edit();
+    e.focus();
+    plat::Event raw{.type = plat::EventType::TextPreedit, .text = "chào"};
+    raw.textReplacement = plat::TextRange{0, 0};
+    ui::Event event{ui::EventType::TextPreedit};
+    event.raw = &raw;
+    e.onEvent(event);
+    c.openSchedule();
+    pump();
+    CHECK_STR(e.text(), "chào");
+    CHECK(!e.composition());
+    REQUIRE(h.win->topPopup() != nullptr);
+    auto *schedule = static_cast<ui::Clickable *>(findView(h.win->topPopup(), [](ui::View *v) {
+        return v->accessibleName() == "Schedule";
+    }));
+    REQUIRE(schedule != nullptr);
+    schedule->activate();
+    pump();
+    CHECK_STR(h.backend.scheduledText, "chào");
+}
+
+TEST("composer: switching conversation preserves pending IME text in its original draft") {
+    Harness h;
+    auto   &c = h.composer();
+    c.edit().focus();
+    plat::Event raw{.type = plat::EventType::TextPreedit, .text = "chào"};
+    raw.textReplacement = plat::TextRange{0, 0};
+    ui::Event event{ui::EventType::TextPreedit};
+    event.raw = &raw;
+    c.edit().onEvent(event);
+    c.setTarget(h.conv("D0JONAS"), 0);
+    CHECK(c.edit().empty());
+    c.setTarget(h.conv("C0DESIGN"), 0);
+    CHECK_STR(c.edit().text(), "chào");
+    CHECK(!c.edit().composition());
+}
+
+TEST("composer: editing a sent message preserves an IME draft set aside") {
+    Harness h;
+    auto   &c = h.composer();
+    c.edit().focus();
+    h.backend.send(h.conv("C0DESIGN"), "sent", 0, nullptr);
+    pump();
+    const Ts    ts = h.store.conversation(h.conv("C0DESIGN")).messages.back().ts;
+    plat::Event raw{.type = plat::EventType::TextPreedit, .text = "chào"};
+    raw.textReplacement = plat::TextRange{0, 0};
+    ui::Event event{ui::EventType::TextPreedit};
+    event.raw = &raw;
+    c.edit().onEvent(event);
+    c.beginEdit(ts);
+    c.endEdit();
+    CHECK_STR(c.edit().text(), "chào");
+}
+
+TEST("composer: cancelling IME replacement restores send affordance without changing the draft") {
+    Harness h;
+    auto   &c = h.composer();
+    auto   &e = c.edit();
+    e.focus();
+    e.setText("draft");
+    plat::Event raw{.type = plat::EventType::TextPreedit, .text = " "};
+    raw.textReplacement = plat::TextRange{0, 5};
+    ui::Event event{ui::EventType::TextPreedit};
+    event.raw = &raw;
+    e.onEvent(event);
+    pump();
+    CHECK(c.sendButton()->tint() == ui::C::DropArrow);
+    raw.compositionEnd = plat::CompositionEnd::Cancel;
+    e.onEvent(event);
+    pump();
+    CHECK_STR(e.text(), "draft");
+    CHECK(c.sendButton()->tint() == ui::C::AccentText);
 }
 
 TEST("composer: the window's is disabled until a conversation opens; an embedded one is not") {

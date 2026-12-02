@@ -24,9 +24,11 @@
 
 #include "app/model/backend.h"
 #include "app/slack/credentials.h"
+#include "app/slack/slack_read_state.h"
 #include "app/slack/web_api.h"
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -87,7 +89,8 @@ public:
     void setActivityRead(const ActivityItem &item, bool read) override;
     void loadMessage(model::ConvRef conv, model::Ts ts, MessageDone done) override;
     void resolveChannel(const std::string &id) override;
-    bool threadFollowed(model::ConvRef conv, model::Ts root) const override;
+    bool      threadFollowed(model::ConvRef conv, model::Ts root) const override;
+    model::Ts threadReadFloor(model::ConvRef conv, model::Ts root) const override;
     void resolveUser(model::UserRef u) override;
     void requestPresence(model::UserRef u) override;
 
@@ -115,6 +118,7 @@ public:
     void moveToSection(model::ConvRef conv, const std::string &id) override;
     void moveSection(const std::string &id, int step) override;
     void openDm(model::UserRef user, std::function<void(model::ConvRef)> done) override;
+    void reopen(model::ConvRef conv) override;
     void joinChannel(model::ConvRef conv, ConvDone done) override;
     void createChannel(std::string name, bool isPrivate, ConvDone done) override;
     void loadChannelDirectory() override;
@@ -122,7 +126,10 @@ public:
     void setSaved(model::ConvRef conv, model::Ts ts, bool saved) override;
     void deleteFile(model::ConvRef conv, model::Ts ts, const std::string &fileId) override;
     void deleteAttachment(model::ConvRef conv, model::Ts ts, int attachmentId, Done done) override;
-    void downloadFile(const std::string &url, std::string toPath, Done done) override;
+    void cancelDownload(const std::string &toPath) override;
+    void downloadFile(
+        const std::string &url, std::string toPath, Done done, Progress progress = {}
+    ) override;
     void setReminder(model::ConvRef conv, model::Ts ts, int64_t dueSecs) override;
     void userTyping(model::ConvRef conv, model::Ts threadTs) override;
     void setPresence(bool away, Done done) override;
@@ -231,6 +238,7 @@ public:
     // (session tokens only: OAuth ones show full names).
     void                                     setNamesMode(NamesMode mode) override;
     PresenceLink                             presenceLink() const override;
+    bool                                     holdsPresenceLink() const override;
     void                                     noteUserActivity() override;
     void                                     setWindowVisible(bool visible) override;
     RtmPresence                             *presenceLinkForTest() const; // null: OAuth
@@ -238,6 +246,40 @@ public:
     void readCallForTest(std::string method, std::string form, ApiDone done, bool background) {
         readCall(std::move(method), std::move(form), std::move(done), background);
     }
+    void pollUnreadCountsForTest();
+    void reloadConversationsForTest() { reloadConversations(); }
+    void reconcileConversationReadStateForTest(const std::string &channel) {
+        reconcileConversationReadState(channel);
+    }
+    readstate::DispatchContext captureReadDispatchForTest() { return captureReadDispatch(); }
+    void recordUnreadArrivalForTest(
+        model::ConvRef   c,
+        model::Ts        ts,
+        uint32_t         unread,
+        uint32_t         mentions,
+        readstate::Scope scope      = readstate::Scope::MainConversation,
+        model::Ts        threadRoot = 0
+    ) {
+        recordUnreadArrival(c, ts, unread, mentions, scope, threadRoot);
+    }
+    void applyReadObservationForTest(
+        model::ConvRef                  c,
+        const readstate::Observation     &obs,
+        const readstate::DispatchContext &context,
+        bool                              allowBackwardCursor = false
+    ) {
+        applyReadObservation(c, obs, context, allowBackwardCursor);
+    }
+    void applyMarkedEventForTest(const std::string &channel, const readstate::Observation &obs) {
+        applyMarkedEvent(channel, obs);
+    }
+    void readCallObservedForTest(
+        std::string method,
+        std::string form,
+        std::function<void(const json::Document &, const std::string &, const readstate::DispatchContext &)>
+             done,
+        bool background = false
+    );
 
     // ── Shared by both halves ───────────────────────────────────────────────
     // A Web API call with this workspace's auth; tracked so the destructor
@@ -301,7 +343,11 @@ private:
     void                 followThread(model::ConvRef c, model::Ts root);
     // Merges a conversation the server just described (channel_created,
     // conversations.info) keeping what only this client knows.
-    model::ConvRef       mergeConversation(model::Conversation fresh);
+    model::ConvRef       mergeConversation(
+        model::Conversation               fresh,
+        const readstate::Observation     *obs     = nullptr,
+        const readstate::DispatchContext *context = nullptr
+    );
     void                 reloadConversations();
     void                 backfillOpen(); // the open chat's head page, now
     void                 reloadUsergroups();
@@ -318,11 +364,65 @@ private:
     // slack_backend.cpp): which conversations, and one conversations.info
     // on the paced lane (null: it failed; channel_not_found marks it dead).
     std::vector<std::string> directConversationIds() const;
-    void sweepInfo(const std::string &id, std::function<void(model::Conversation *info)> done);
-    // A read call — or a write that is safe to repeat — with rate limits,
+    void sweepInfo(
+        const std::string                                                  &id,
+        std::function<void(const readstate::ConversationObservation *info)> done
+    );
+    // Per-conversation local read/unread intent & generation reconciliation.
+    readstate::DispatchContext captureReadDispatch();
+    void recordUnreadArrival(
+        model::ConvRef   c,
+        model::Ts        ts,
+        uint32_t         unread,
+        uint32_t         mentions,
+        readstate::Scope scope      = readstate::Scope::MainConversation,
+        model::Ts        threadRoot = 0
+    );
+    void retireReadEvidence(const std::string &channel, model::Ts through);
+    void retireThreadReadEvidence(model::ConvRef c, model::Ts root, model::Ts through);
+    void applyReadObservation(
+        model::ConvRef                    c,
+        const readstate::Observation     &obs,
+        const readstate::DispatchContext &context,
+        bool                              allowBackwardCursor = false
+    );
+    readstate::ReadDecision prepareReadObservation(
+        model::ConvRef                    c,
+        const model::Conversation        &candidate,
+        const readstate::Observation     &obs,
+        const readstate::DispatchContext &context,
+        bool                              allowBackwardCursor = false
+    ) const;
+    bool commitReadDecision(
+        model::ConvRef                    c,
+        const readstate::ReadDecision    &decision,
+        const readstate::DispatchContext &context
+    );
+    void     queueReadReconcile(const std::string &channel);
+    void     pumpReadReconcile();
+    void     traceReadObservation(
+        model::ConvRef                    c,
+        const readstate::Observation     &obs,
+        const readstate::DispatchContext &context,
+        model::Ts                         beforeRead,
+        uint32_t                          beforeUnread,
+        uint32_t                          beforeMentions,
+        const char                       *decision,
+        size_t                            absorbedArrivals = 0
+    ) const;
+    uint64_t noteLocalMark(const std::string &channel, model::Ts desired);
+    void     onMarkQueueDrained(const std::string &channel, uint64_t gen, bool ok);
+    void     applyMarkedEvent(const std::string &channel, const readstate::Observation &obs);
+    void     reconcileConversationReadState(const std::string &channel);
+    bool     snapshotAllowed(const std::string &channel, uint64_t dispatchEpoch) const;
+    uint64_t readDispatchEpoch() const;
+    // A read call with rate limits,
     // lost connections and transient errors waited out; background: the
     // paced 1.2 s lane, which holds while a Normal call is outstanding.
     void readCall(std::string method, std::string form, ApiDone done, bool background = false);
+    // readCall for a write safe to repeat: the same retries, never merged
+    // with an identical call while its method is throttled (order matters).
+    void writeCall(std::string method, std::string form, ApiDone done);
     // Every page of a cursored read call (next_cursor), on the read lane:
     // onPage(root[key]) per page, then onDone("" or the first error).
     void readPages(
@@ -373,6 +473,8 @@ private:
     std::unique_ptr<net::Client>       _transfers;
     net::Client                       &transfers();
     std::vector<std::shared_ptr<Done>> _downloads; // downloadFile's, until answered
+    // The same by destination, for cancelDownload: the transfer and its done.
+    std::unordered_map<std::string, std::pair<net::RequestId, std::shared_ptr<Done>>> _downloadsTo;
     bool                               _authLost = false;
     // Enterprise Grid (auth.test's enterprise_id), and the thread
     // methods there refused without team_id once: they send it since.
@@ -385,6 +487,27 @@ private:
     // where that is refused.
     bool                               _messagesListUnavailable = false;
     void                               fillActivity(ActivityFeed page, ActivityDone done);
+    struct ReadIntent {
+        uint64_t                        gen               = 0;
+        uint64_t                        epoch             = 0;
+        model::Ts                       desired           = 0;
+        bool                            pending           = false;
+        bool                            awaitingEcho      = false;
+        bool                            reconcileInFlight = false;
+        bool                            reconcileQueued   = false;
+        uint64_t                        acceptedObsEpoch  = 0;
+        uint64_t                        acceptedDispatchId = 0;
+        uint64_t                        invalidatedEpoch  = 0;
+        std::vector<readstate::Arrival> arrivals;
+    };
+    std::unordered_map<std::string, ReadIntent> _readIntent;
+    uint64_t                                    _readEpoch        = 0;
+    uint64_t                                    _nextDispatchId   = 0;
+    uint64_t                                    _arrivalEpoch     = 0;
+    uint64_t                                    _observationEpoch = 0;
+    std::deque<std::string>                     _reconcileQueue;
+    bool                                        _reconcileActive  = false;
+
     std::shared_ptr<bool>              _alive;
     Read                              *_read  = nullptr;
     Write                             *_write = nullptr;

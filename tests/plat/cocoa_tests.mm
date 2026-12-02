@@ -24,6 +24,20 @@ using namespace plat_test;
 @implementation FakeDragInfo
 @end
 
+// Deterministic native callback sequences, without changing the user's input source.
+@interface                BatchInputView : PlatView
+@property(nonatomic) BOOL unmarkFirst;
+@end
+@implementation BatchInputView
+- (void)interpretKeyEvents:(NSArray<NSEvent *> *)events {
+    if (self.unmarkFirst)
+        [self unmarkText];
+    else
+        [self insertText:@"a" replacementRange:NSMakeRange(NSNotFound, 0)];
+    [self insertText:@"X" replacementRange:NSMakeRange(NSNotFound, 0)];
+}
+@end
+
 namespace {
 
 bool has(const std::vector<std::string> &v, const char *s) {
@@ -226,6 +240,169 @@ void casePartialPresentsKeepEveryFrame() {
             win->endPaint({});
         }
         win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+void caseCoalescedStaleAndOverwriting() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::unique_ptr<Window> win =
+            app->createWindow({.title = "plat coalesce", .size = {160, 120}});
+        auto &cw = static_cast<cocoa::CocoaWindow &>(*win);
+        pumpRunLoop(0.2);
+
+        Canvas c = win->beginPaintOverwriting({});
+        CHECK(c.pixels && c.width > 0 && c.height > 0);
+        if (!c.pixels)
+            return;
+        const int             w = c.width, h = c.height;
+        std::vector<uint32_t> model(size_t(w) * h, 0xff203040u);
+        for (int y = 0; y < h; ++y)
+            std::memcpy(c.pixels + size_t(y) * c.stride, &model[size_t(y) * w], size_t(w) * 4);
+        win->endPaint({});
+        CHECK(presentedEquals(cw, model, w, h));
+
+        // Repeatedly damage overlapping/same rects > 32 times and pass willOverwrite hints.
+        const plat::Rect r1{8, 8, w / 3, h / 3};
+        const plat::Rect r2{w / 4, h / 4, w / 3, h / 3};
+        for (int f = 0; f < 45; ++f) {
+            const plat::Rect r = (f & 1) ? r1 : r2;
+            c                  = cw.beginPaintOverwriting({r});
+            CHECK(c.pixels != nullptr);
+            if (!c.pixels)
+                return;
+            // Everything outside r must still match the latest presented model.
+            bool outsideOk = true;
+            for (int y = 0; y < h && outsideOk; ++y)
+                for (int x = 0; x < w; ++x)
+                    if ((x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h) &&
+                        c.pixels[size_t(y) * c.stride + x] != model[size_t(y) * w + x]) {
+                        outsideOk = false;
+                        break;
+                    }
+            CHECK(outsideOk);
+            const uint32_t col = 0xff000000u | uint32_t((f + 1) * 2654435761u);
+            for (int y = r.y; y < r.y + r.h; ++y)
+                for (int x = r.x; x < r.x + r.w; ++x) {
+                    c.pixels[size_t(y) * c.stride + x] = col;
+                    model[size_t(y) * w + x]           = col;
+                }
+            win->endPaint({{-20, -20, 10, 10}, r});
+            CHECK(presentedEquals(cw, model, w, h));
+        }
+
+        // Full-canvas overwrite hint skips staleAll recovery safely.
+        const plat::Rect all{0, 0, w, h};
+        c = cw.beginPaintOverwriting({all});
+        CHECK(c.pixels != nullptr);
+        if (c.pixels) {
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    c.pixels[size_t(y) * c.stride + x] = 0xffabcdefu;
+                    model[size_t(y) * w + x]           = 0xffabcdefu;
+                }
+            win->endPaint({all});
+            CHECK(presentedEquals(cw, model, w, h));
+        }
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+void caseMouseMovedCoalescing() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        auto                   &ca = static_cast<cocoa::CocoaApp &>(*app);
+        std::unique_ptr<Window> w1 = app->createWindow({.title = "coalesce 1", .size = {120, 80}});
+        std::unique_ptr<Window> w2 = app->createWindow({.title = "coalesce 2", .size = {120, 80}});
+        auto                   &cw1 = static_cast<cocoa::CocoaWindow &>(*w1);
+        auto                   &cw2 = static_cast<cocoa::CocoaWindow &>(*w2);
+        pumpRunLoop(0.1);
+        app->pump(0);
+
+        struct Seen {
+            bool                 isMove;
+            NSInteger            winNum;
+            NSEventModifierFlags mods;
+            NSPoint              loc;
+        };
+        std::vector<Seen> seen;
+        constexpr short   kFenceSubtype = 99;
+        ca.testDispatchObserver = [&](NSEvent *ev) {
+            if (ev.type == NSEventTypeMouseMoved) {
+                seen.push_back({true, ev.windowNumber, ev.modifierFlags, ev.locationInWindow});
+            } else if (ev.type == NSEventTypeApplicationDefined && ev.subtype == kFenceSubtype) {
+                seen.push_back({false, ev.windowNumber, ev.modifierFlags, ev.locationInWindow});
+            }
+        };
+
+        const auto postMove = [&](NSWindow *win, NSEventModifierFlags mods, NSPoint pt) {
+            NSEvent *ev = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                             location:pt
+                                        modifierFlags:mods
+                                            timestamp:NSProcessInfo.processInfo.systemUptime
+                                         windowNumber:win.windowNumber
+                                              context:nil
+                                          eventNumber:0
+                                           clickCount:0
+                                             pressure:0];
+            [NSApp postEvent:ev atStart:NO];
+        };
+        postMove(cw1.window, 0, NSMakePoint(10, 10));
+        postMove(cw1.window, 0, NSMakePoint(20, 20));
+        postMove(cw1.window, 0, NSMakePoint(30, 30));
+        postMove(cw1.window, NSEventModifierFlagShift, NSMakePoint(40, 40));
+        postMove(cw1.window, NSEventModifierFlagShift, NSMakePoint(50, 50));
+        postMove(cw2.window, NSEventModifierFlagShift, NSMakePoint(60, 60));
+        NSEvent *fence = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                            location:NSZeroPoint
+                                       modifierFlags:0
+                                           timestamp:0
+                                        windowNumber:0
+                                             context:nil
+                                             subtype:kFenceSubtype
+                                               data1:0
+                                               data2:0];
+        [NSApp postEvent:fence atStart:NO];
+        postMove(cw1.window, 0, NSMakePoint(70, 70));
+        postMove(cw1.window, 0, NSMakePoint(80, 80));
+
+        app->pump(0);
+        ca.testDispatchObserver = nullptr;
+
+        CHECK(seen.size() == 5);
+        if (seen.size() == 5) {
+            CHECK(seen[0].isMove && seen[0].winNum == cw1.window.windowNumber);
+            CHECK((seen[0].mods & NSEventModifierFlagDeviceIndependentFlagsMask) == 0);
+            CHECK(seen[0].loc.x == 30 && seen[0].loc.y == 30);
+
+            CHECK(seen[1].isMove && seen[1].winNum == cw1.window.windowNumber);
+            CHECK((seen[1].mods & NSEventModifierFlagShift) != 0);
+            CHECK(seen[1].loc.x == 50 && seen[1].loc.y == 50);
+
+            CHECK(seen[2].isMove && seen[2].winNum == cw2.window.windowNumber);
+            CHECK((seen[2].mods & NSEventModifierFlagShift) != 0);
+            CHECK(seen[2].loc.x == 60 && seen[2].loc.y == 60);
+
+            CHECK(!seen[3].isMove);
+
+            CHECK(seen[4].isMove && seen[4].winNum == cw1.window.windowNumber);
+            CHECK((seen[4].mods & NSEventModifierFlagDeviceIndependentFlagsMask) == 0);
+            CHECK(seen[4].loc.x == 80 && seen[4].loc.y == 80);
+        }
+        w2.reset();
+        w1.reset();
         pumpRunLoop(0.05);
     }
 }
@@ -488,16 +665,661 @@ void caseWindowMenuHasOneFullScreenEntry() {
     }
 }
 
+// ── IME & NSTextInputClient tests ──────────────────────────────────────────
+
+void caseImeDocumentQueries() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::unique_ptr<Window> win = app->createWindow({.title = "ime doc queries", .size = {160, 120}});
+        PlatView               *view = static_cast<cocoa::CocoaWindow &>(*win).view;
+        pumpRunLoop(0.05);
+
+        // Seed committed "abc", caret 3
+        win->setTextInput({
+            .enabled  = true,
+            .document = plat::TextDocument{
+                .text   = "abc",
+                .anchor = 3,
+                .caret  = 3,
+            }
+        });
+
+        CHECK([view hasMarkedText] == NO);
+        NSRange mr = [view markedRange];
+        CHECK(mr.location == NSNotFound);
+        NSRange sr = [view selectedRange];
+        CHECK(sr.location == 3 && sr.length == 0);
+
+        NSRange actual = NSMakeRange(NSNotFound, 0);
+        NSAttributedString *s = [view attributedSubstringForProposedRange:NSMakeRange(0, 3) actualRange:&actual];
+        CHECK(s != nil && [s.string isEqualToString:@"abc"]);
+        CHECK(actual.location == 0 && actual.length == 3);
+
+        s = [view attributedSubstringForProposedRange:NSMakeRange(1, 1) actualRange:&actual];
+        CHECK(s != nil && [s.string isEqualToString:@"b"]);
+        CHECK(actual.location == 1 && actual.length == 1);
+
+        // Out of bounds proposed range clamped to existing
+        s = [view attributedSubstringForProposedRange:NSMakeRange(2, 5) actualRange:&actual];
+        CHECK(s != nil && [s.string isEqualToString:@"c"]);
+        CHECK(actual.location == 2 && actual.length == 1);
+
+        // Proposed range entirely past end returns nil
+        actual = NSMakeRange(999, 999);
+        s = [view attributedSubstringForProposedRange:NSMakeRange(5, 1) actualRange:&actual];
+        CHECK(s == nil);
+        CHECK(actual.location == NSNotFound);
+
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+void caseImeReplacementRanges() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::vector<Event> got;
+        app->setEventHandler([&](const Event &e) { got.push_back(e); });
+        std::unique_ptr<Window> win = app->createWindow({.title = "ime replacement", .size = {160, 120}});
+        PlatView               *view = static_cast<cocoa::CocoaWindow &>(*win).view;
+        pumpRunLoop(0.05);
+
+        // Seed committed "abc", caret 3
+        win->setTextInput({
+            .enabled  = true,
+            .document = plat::TextDocument{
+                .text   = "abc",
+                .anchor = 3,
+                .caret  = 3,
+            }
+        });
+        got.clear();
+
+        // Insert "é" replacing "b" at range {1, 1}
+        [view insertText:@"é" replacementRange:NSMakeRange(1, 1)];
+        CHECK(got.size() == 1);
+        if (!got.empty()) {
+            CHECK(got[0].type == EventType::TextInput);
+            CHECK(got[0].text == "é");
+            CHECK(got[0].textReplacement.has_value());
+            if (got[0].textReplacement) {
+                CHECK(got[0].textReplacement->begin == 1);
+                CHECK(got[0].textReplacement->end == 2);
+            }
+        }
+
+        // Now test empty-text replacement (deletion):
+        // Re-seed document "abc", caret 3
+        got.clear();
+        win->setTextInput({
+            .enabled  = true,
+            .document = plat::TextDocument{
+                .text   = "abc",
+                .anchor = 3,
+                .caret  = 3,
+            }
+        });
+
+        [view insertText:@"" replacementRange:NSMakeRange(1, 1)];
+        CHECK(got.size() == 1);
+        if (!got.empty()) {
+            CHECK(got[0].type == EventType::TextInput);
+            CHECK(got[0].text.empty());
+            CHECK(got[0].textReplacement.has_value());
+            if (got[0].textReplacement) {
+                CHECK(got[0].textReplacement->begin == 1);
+                CHECK(got[0].textReplacement->end == 2);
+            }
+        }
+
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+void caseImeUnicodeRanges() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::vector<Event> got;
+        app->setEventHandler([&](const Event &e) { got.push_back(e); });
+        std::unique_ptr<Window> win = app->createWindow({.title = "ime unicode", .size = {160, 120}});
+        PlatView               *view = static_cast<cocoa::CocoaWindow &>(*win).view;
+        pumpRunLoop(0.05);
+
+        // String: "A😀e\u0301Z"
+        // 'A'       : UTF-8 0..1 (len 1), UTF-16 0..1 (len 1)
+        // '😀'      : UTF-8 1..5 (len 4), UTF-16 1..3 (len 2 - surrogate pair)
+        // 'e\u0301' : UTF-8 5..8 (len 3), UTF-16 3..5 (len 2)
+        // 'Z'       : UTF-8 8..9 (len 1), UTF-16 5..6 (len 1)
+        const std::string text = "A\xF0\x9F\x98\x80" "e\xCC\x81" "Z";
+        win->setTextInput({
+            .enabled  = true,
+            .document = plat::TextDocument{
+                .text   = text,
+                .anchor = uint32_t(text.size()),
+                .caret  = uint32_t(text.size()),
+            }
+        });
+
+        // Proposed range {3, 2} in UTF-16 corresponds to "e\u0301" (UTF-8 bytes 5..8)
+        NSRange actual = NSMakeRange(NSNotFound, 0);
+        NSAttributedString *s = [view attributedSubstringForProposedRange:NSMakeRange(3, 2) actualRange:&actual];
+        CHECK(s != nil && [s.string isEqualToString:@"e\u0301"]);
+        CHECK(actual.location == 3 && actual.length == 2);
+
+        // Splitting a surrogate pair: surrogate is at UTF-16 1..3. Proposing {1, 1} splits it.
+        actual = NSMakeRange(123, 456);
+        s = [view attributedSubstringForProposedRange:NSMakeRange(1, 1) actualRange:&actual];
+        CHECK(s == nil);
+        CHECK(actual.location == NSNotFound);
+
+        got.clear();
+        // Replacement range targeting {3, 2} should map to UTF-8 {5, 8}
+        [view insertText:@"E" replacementRange:NSMakeRange(3, 2)];
+        CHECK(got.size() == 1);
+        if (!got.empty()) {
+            CHECK(got[0].type == EventType::TextInput);
+            CHECK(got[0].text == "E");
+            CHECK(got[0].textReplacement.has_value());
+            if (got[0].textReplacement) {
+                CHECK(got[0].textReplacement->begin == 5);
+                CHECK(got[0].textReplacement->end == 8);
+            }
+        }
+
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+void caseImeMarkedReplacement() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::vector<Event> got;
+        app->setEventHandler([&](const Event &e) { got.push_back(e); });
+        std::unique_ptr<Window> win = app->createWindow({.title = "ime marked", .size = {160, 120}});
+        PlatView               *view = static_cast<cocoa::CocoaWindow &>(*win).view;
+        pumpRunLoop(0.05);
+
+        // Seed committed "abc", caret 1
+        win->setTextInput({
+            .enabled  = true,
+            .document = plat::TextDocument{
+                .text   = "abc",
+                .anchor = 1,
+                .caret  = 1,
+            }
+        });
+        got.clear();
+
+        // setMarkedText:@"ti" replacementRange:{0, 1}
+        [view setMarkedText:@"ti" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(0, 1)];
+        CHECK([view hasMarkedText] == YES);
+        NSRange mr = [view markedRange];
+        CHECK(mr.location == 0 && mr.length == 2);
+        NSRange sr = [view selectedRange];
+        CHECK(sr.location == 2 && sr.length == 0);
+
+        CHECK(got.size() == 1);
+        if (!got.empty()) {
+            CHECK(got[0].type == EventType::TextPreedit);
+            CHECK(got[0].text == "ti");
+            CHECK(got[0].preeditCursorBegin == 2);
+            CHECK(got[0].preeditCursorEnd == 2);
+            CHECK(got[0].textReplacement.has_value());
+            if (got[0].textReplacement) {
+                CHECK(got[0].textReplacement->begin == 0);
+                CHECK(got[0].textReplacement->end == 1);
+            }
+        }
+
+        // Substring queries over marked + committed text:
+        // effective text should be "ti" + "bc" = "tibc"
+        NSRange actual = NSMakeRange(NSNotFound, 0);
+        NSAttributedString *s = [view attributedSubstringForProposedRange:NSMakeRange(0, 2) actualRange:&actual];
+        CHECK(s != nil && [s.string isEqualToString:@"ti"]);
+        CHECK(actual.location == 0 && actual.length == 2);
+
+        s = [view attributedSubstringForProposedRange:NSMakeRange(2, 2) actualRange:&actual];
+        CHECK(s != nil && [s.string isEqualToString:@"bc"]);
+        CHECK(actual.location == 2 && actual.length == 2);
+
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+void caseImePartialMarkedSelection() {
+    @autoreleasepool {
+        std::string err;
+        auto        app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::vector<Event> got;
+        app->setEventHandler([&](const Event &e) { got.push_back(e); });
+        auto      win  = app->createWindow({.title = "ime partial selection", .size = {160, 120}});
+        PlatView *view = static_cast<cocoa::CocoaWindow &>(*win).view;
+        win->setTextInput(
+            {.enabled = true, .document = TextDocument{.text = "LR", .anchor = 1, .caret = 1}}
+        );
+        [view setMarkedText:@"😀ac"
+               selectedRange:NSMakeRange(4, 0)
+            replacementRange:NSMakeRange(1, 0)];
+        got.clear();
+        [view setMarkedText:@"é"
+               selectedRange:NSMakeRange(1, 0)
+            replacementRange:NSMakeRange(3, 1)];
+        CHECK(got.size() == 1);
+        if (got.size() != 1)
+            return;
+        CHECK(got[0].text == "😀éc");
+        CHECK(got[0].preeditCursorBegin == 6);
+        CHECK(got[0].preeditCursorEnd == 6);
+        CHECK([view selectedRange].location == 4);
+
+        win->setTextInput(
+            {.enabled = true, .document = TextDocument{.text = "LR", .anchor = 1, .caret = 1}}
+        );
+        [view setMarkedText:@"abc"
+               selectedRange:NSMakeRange(3, 0)
+            replacementRange:NSMakeRange(1, 0)];
+        got.clear();
+        [view setMarkedText:@"X"
+               selectedRange:NSMakeRange(1, 0)
+            replacementRange:NSMakeRange(3, 2)];
+        CHECK(got.size() == 1);
+        if (got.size() != 1)
+            return;
+        CHECK(got[0].text == "abX");
+        CHECK(got[0].preeditCursorBegin == 3);
+        CHECK([view selectedRange].location == 4);
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+void caseImeRejectsInvalidEdits() {
+    @autoreleasepool {
+        std::string err;
+        auto        app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::vector<Event> got;
+        app->setEventHandler([&](const Event &e) { got.push_back(e); });
+        auto      win  = app->createWindow({.title = "ime invalid edits", .size = {160, 120}});
+        PlatView *view = static_cast<cocoa::CocoaWindow &>(*win).view;
+        for (NSRange invalid :
+             {NSMakeRange(4, 0), NSMakeRange(2, 2), NSMakeRange(1, NSUIntegerMax)}) {
+            win->setTextInput(
+                {.enabled = true, .document = TextDocument{.text = "abc", .anchor = 3, .caret = 3}}
+            );
+            got.clear();
+            [view insertText:@"X" replacementRange:invalid];
+            CHECK(got.empty());
+            CHECK([view selectedRange].location == 3);
+            got.clear();
+            [view setMarkedText:@"X" selectedRange:NSMakeRange(1, 0) replacementRange:invalid];
+            CHECK(got.empty());
+            CHECK(![view hasMarkedText]);
+        }
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+void caseImeDisjointMarkedEdits() {
+    @autoreleasepool {
+        std::string err;
+        auto        app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::vector<Event> got;
+        app->setEventHandler([&](const Event &e) { got.push_back(e); });
+        auto      win  = app->createWindow({.title = "ime disjoint edits", .size = {160, 120}});
+        PlatView *view = static_cast<cocoa::CocoaWindow &>(*win).view;
+        for (bool mark : {false, true}) {
+            for (bool before : {false, true}) {
+                win->setTextInput(
+                    {.enabled  = true,
+                     .document = TextDocument{.text = "abcdef", .anchor = 1, .caret = 1}}
+                );
+                [view setMarkedText:(before ? @"E" : @"B")
+                       selectedRange:NSMakeRange(1, 0)
+                    replacementRange:NSMakeRange(before ? 4 : 1, 1)];
+                got.clear();
+                NSRange r = NSMakeRange(before ? 1 : 4, 1);
+                if (mark)
+                    [view setMarkedText:@"X" selectedRange:NSMakeRange(1, 0) replacementRange:r];
+                else
+                    [view insertText:@"X" replacementRange:r];
+                CHECK(got.size() == 1);
+                if (got.size() != 1)
+                    return;
+                CHECK(got[0].text == (before ? "XcdE" : "BcdX"));
+                CHECK(got[0].textReplacement == std::optional<plat::TextRange>({1, 5}));
+            }
+        }
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+void caseImeBatchedCallbacks() {
+    @autoreleasepool {
+        std::string err;
+        auto        app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        auto            win   = app->createWindow({.title = "ime batch", .size = {160, 120}});
+        auto           &cw    = static_cast<cocoa::CocoaWindow &>(*win);
+        BatchInputView *view  = [[BatchInputView alloc] initWithFrame:NSMakeRect(0, 0, 160, 120)];
+        view.owner            = &cw;
+        cw.view               = view;
+        cw.window.contentView = view;
+        auto key              = [&] {
+            return [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                    location:NSZeroPoint
+                               modifierFlags:0
+                                   timestamp:0
+                                windowNumber:cw.window.windowNumber
+                                     context:nil
+                                  characters:@"x"
+                 charactersIgnoringModifiers:@"x"
+                                   isARepeat:NO
+                                     keyCode:7];
+        };
+        std::vector<Event> got;
+        app->setEventHandler([&](const Event &e) { got.push_back(e); });
+        win->setTextInput(
+            {.enabled = true, .document = TextDocument{.text = "A", .anchor = 1, .caret = 1}}
+        );
+        [view setMarkedText:@"bc"
+               selectedRange:NSMakeRange(2, 0)
+            replacementRange:NSMakeRange(1, 0)];
+        view.unmarkFirst = YES;
+        got.clear();
+        [view keyDown:key()];
+        CHECK(got.size() == 2);
+        if (got.size() == 2) {
+            CHECK(got[0].compositionEnd == CompositionEnd::Commit);
+            CHECK(got[1].textReplacement == std::optional<plat::TextRange>({3, 3}));
+        }
+        // Each callback can change focus or authoritatively replace the document.
+        view.unmarkFirst = NO;
+        for (bool focusChange : {false, true}) {
+            win->setTextInput({.enabled = true, .document = TextDocument{}});
+            int delivered = 0;
+            app->setEventHandler([&](const Event &e) {
+                if (e.type != EventType::TextInput)
+                    return;
+                ++delivered;
+                if (delivered == 1) {
+                    if (focusChange)
+                        win->setTextInput({.enabled = false});
+                    win->setTextInput(
+                        {.enabled  = true,
+                         .document = TextDocument{.text = "fresh", .anchor = 5, .caret = 5}}
+                    );
+                }
+            });
+            [view keyDown:key()];
+            CHECK(delivered == 1);
+        }
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+void caseImeCallbackOrdering() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::vector<Event> got;
+        app->setEventHandler([&](const Event &e) { got.push_back(e); });
+        std::unique_ptr<Window> win = app->createWindow({.title = "ime ordering", .size = {160, 120}});
+        PlatView               *view = static_cast<cocoa::CocoaWindow &>(*win).view;
+        pumpRunLoop(0.05);
+
+        win->setTextInput({
+            .enabled  = true,
+            .document = plat::TextDocument{
+                .text   = "hello",
+                .anchor = 5,
+                .caret  = 5,
+            }
+        });
+        got.clear();
+
+        // Simulate typing a simple character 'a' (keyCode 0 on US keyboard)
+        NSEvent *keyEv = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                          location:NSZeroPoint
+                                     modifierFlags:0
+                                         timestamp:0
+                                      windowNumber:static_cast<cocoa::CocoaWindow &>(*win).window.windowNumber
+                                           context:nil
+                                        characters:@"a"
+                       charactersIgnoringModifiers:@"a"
+                                         isARepeat:NO
+                                           keyCode:0];
+        [view keyDown:keyEv];
+
+        // Should receive KeyDown followed by TextInput
+        CHECK(got.size() == 2);
+        if (got.size() >= 2) {
+            CHECK(got[0].type == EventType::KeyDown);
+            CHECK(got[0].key == Key::A);
+            CHECK(got[1].type == EventType::TextInput);
+            CHECK(got[1].text == "a");
+        }
+
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+void caseImeEndComposition() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::vector<Event> got;
+        app->setEventHandler([&](const Event &e) { got.push_back(e); });
+        std::unique_ptr<Window> win = app->createWindow({.title = "ime end comp", .size = {160, 120}});
+        PlatView               *view = static_cast<cocoa::CocoaWindow &>(*win).view;
+        pumpRunLoop(0.05);
+
+        win->setTextInput({
+            .enabled  = true,
+            .document = plat::TextDocument{
+                .text   = "test",
+                .anchor = 4,
+                .caret  = 4,
+            }
+        });
+
+        // 1. setMarkedText, then cancel via cancelOperation:
+        [view setMarkedText:@"foo" selectedRange:NSMakeRange(3, 0) replacementRange:NSMakeRange(4, 0)];
+        CHECK([view hasMarkedText] == YES);
+        got.clear();
+
+        // Simulate Escape key which AppKit maps to cancelOperation:
+        NSEvent *escEv = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                          location:NSZeroPoint
+                                     modifierFlags:0
+                                         timestamp:0
+                                      windowNumber:static_cast<cocoa::CocoaWindow &>(*win).window.windowNumber
+                                           context:nil
+                                        characters:@"\e"
+                       charactersIgnoringModifiers:@"\e"
+                                         isARepeat:NO
+                                           keyCode:53]; // 53 = Escape
+        [view keyDown:escEv];
+        CHECK([view hasMarkedText] == NO);
+        CHECK(got.size() == 1);
+        if (!got.empty()) {
+            CHECK(got[0].type == EventType::TextPreedit);
+            CHECK(got[0].compositionEnd == plat::CompositionEnd::Cancel);
+        }
+
+        // 2. setMarkedText, then commit via unmarkText
+        [view setMarkedText:@"bar" selectedRange:NSMakeRange(3, 0) replacementRange:NSMakeRange(4, 0)];
+        CHECK([view hasMarkedText] == YES);
+        got.clear();
+
+        [view unmarkText];
+        CHECK([view hasMarkedText] == NO);
+        CHECK(got.size() == 1);
+        if (!got.empty()) {
+            CHECK(got[0].type == EventType::TextPreedit);
+            CHECK(got[0].compositionEnd == plat::CompositionEnd::Commit);
+        }
+
+        // 3. Calling unmarkText when not marked is a no-op (idempotent)
+        got.clear();
+        [view unmarkText];
+        CHECK(got.empty());
+
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+void caseImeKeyOwnership() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::vector<Event> got;
+        app->setEventHandler([&](const Event &e) { got.push_back(e); });
+        std::unique_ptr<Window> win = app->createWindow({.title = "ime key owner", .size = {160, 120}});
+        PlatView               *view = static_cast<cocoa::CocoaWindow &>(*win).view;
+        pumpRunLoop(0.05);
+
+        win->setTextInput({
+            .enabled  = true,
+            .document = plat::TextDocument{
+                .text   = "hello",
+                .anchor = 5,
+                .caret  = 5,
+            }
+        });
+
+        // Set marked text so a composition is active
+        [view setMarkedText:@"w" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(5, 0)];
+        CHECK([view hasMarkedText] == YES);
+        got.clear();
+
+        // Simulate Left Arrow key (keyCode 123, NSLeftArrowFunctionKey = 0xF702)
+        NSString *leftArrowStr = [NSString stringWithFormat:@"%C", (unichar)NSLeftArrowFunctionKey];
+        NSEvent *leftEv = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                           location:NSZeroPoint
+                                      modifierFlags:0
+                                          timestamp:0
+                                       windowNumber:static_cast<cocoa::CocoaWindow &>(*win).window.windowNumber
+                                            context:nil
+                                         characters:leftArrowStr
+                        charactersIgnoringModifiers:leftArrowStr
+                                          isARepeat:NO
+                                            keyCode:123];
+        [view keyDown:leftEv];
+
+        // The unconsumed arrow key should NOT be swallowed by the IME;
+        // KeyDown(Left) must be emitted to the app so the editor can commit the composition and move.
+        CHECK(got.size() == 1);
+        if (!got.empty()) {
+            CHECK(got[0].type == EventType::KeyDown);
+            CHECK(got[0].key == Key::Left);
+        }
+
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
 } // namespace
 
-int main() {
-    runCase("a TIFF-only picture is offered and read as PNG", caseTiffOnlyPictureReadsAsPng);
-    runCase("partial presents keep every frame", casePartialPresentsKeepEveryFrame);
-    runCase("drop target: types while hovering, data once on drop", caseDropTargetEvents);
-    runCase("full screen parks the title-bar toolbar and always puts it back",
-            caseFullScreenParksTheToolbar);
-    runCase("full screen leaves a system title bar alone", caseFullScreenLeavesSystemDecorationsAlone);
-    runCase("the Window menu has one full-screen entry and both shortcuts",
-            caseWindowMenuHasOneFullScreenEntry);
+int main(int argc, char **argv) {
+    const bool imeOnly = argc == 2 && std::strcmp(argv[1], "--ime-only") == 0;
+    if (argc > 1 && !imeOnly)
+        return 2;
+    if (!imeOnly) {
+        runCase("a TIFF-only picture is offered and read as PNG", caseTiffOnlyPictureReadsAsPng);
+        runCase("partial presents keep every frame", casePartialPresentsKeepEveryFrame);
+        runCase(
+            "coalesced stale rects and overwrite hints keep every frame",
+            caseCoalescedStaleAndOverwriting
+        );
+        runCase(
+            "pump coalesces consecutive MouseMoved events in order",
+            caseMouseMovedCoalescing
+        );
+        runCase("drop target: types while hovering, data once on drop", caseDropTargetEvents);
+        runCase(
+            "full screen parks the title-bar toolbar and always puts it back",
+            caseFullScreenParksTheToolbar
+        );
+        runCase(
+            "full screen leaves a system title bar alone",
+            caseFullScreenLeavesSystemDecorationsAlone
+        );
+        runCase(
+            "the Window menu has one full-screen entry and both shortcuts",
+            caseWindowMenuHasOneFullScreenEntry
+        );
+    }
+
+    // Native IME tests
+    runCase("IME document queries and selectedRange", caseImeDocumentQueries);
+    runCase("IME replacement ranges and empty-text replacement", caseImeReplacementRanges);
+    runCase("IME multi-byte and surrogate unicode ranges", caseImeUnicodeRanges);
+    runCase("IME marked replacement over existing text", caseImeMarkedReplacement);
+    runCase("IME partial marked replacement preserves caret prefix", caseImePartialMarkedSelection);
+    runCase("IME rejects out-of-bounds and overflowing edit ranges", caseImeRejectsInvalidEdits);
+    runCase("IME disjoint marked edits preserve intervening text", caseImeDisjointMarkedEdits);
+    runCase(
+        "IME batched callbacks retain ordering and document ownership", caseImeBatchedCallbacks
+    );
+    runCase("IME callback ordering: KeyDown before TextInput", caseImeCallbackOrdering);
+    runCase("IME end composition commit, cancel and idempotency", caseImeEndComposition);
+    runCase("IME key ownership and unconsumed arrow routing", caseImeKeyOwnership);
+
     return summary();
 }

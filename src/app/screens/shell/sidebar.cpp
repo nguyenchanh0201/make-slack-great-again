@@ -14,6 +14,7 @@
 #include "screens/shell/shell_text.h"
 #include "screens/shell/sidebar_footer.h"
 #include "screens/shell/teammate_page.h"
+#include "ui/textedit.h"
 
 #include <algorithm>
 #include <cmath>
@@ -255,6 +256,16 @@ bool deadDm(const model::Store &store, const model::Conversation &c) {
 }
 
 // ── Rows ────────────────────────────────────────────────────────────────────
+
+// A view with a fixed tooltip (a DM's status emoji: the status).
+template <class Base>
+class Tipped final : public Base {
+public:
+    template <class... A>
+    explicit Tipped(std::string t, A &&...a) : Base(std::forward<A>(a)...), tip(std::move(t)) {}
+    std::string tooltip() const override { return tip; }
+    std::string tip;
+};
 
 class SectionHeader final : public HoverRow {
 public:
@@ -510,11 +521,16 @@ public:
                 screens::addTagBadge(this, true, true)->style().margins(6, 0, 0, 0);
             if (!u.statusEmoji.empty()) {
                 const model::Store::EmojiGlyph g = store.emojiFor(u.statusEmoji);
+                // Hovered, the status itself (its text, else the emoji's name).
+                std::string                    tip =
+                    u.statusText.empty() ? str::concat({":", u.statusEmoji, ":"}) : u.statusText;
                 if (!g.unicode.empty()) {
-                    auto *s = add<Label>(g.unicode, Font::Body);
+                    auto *s = add<Tipped<Label>>(std::move(tip), g.unicode, Font::Body);
+                    status  = s;
                     s->style().margins(4, 0, 0, 0).noShrink();
                 } else if (!g.image.empty()) {
-                    auto *s = add<Image>();
+                    auto *s = add<Tipped<Image>>(std::move(tip));
+                    status  = s;
                     s->style().size(15, 15).margins(4, 0, 0, 0).noShrink();
                     s->setFit(Image::Fit::Contain);
                     s->setBitmap(sb._avatars.get(g.image, 30));
@@ -526,8 +542,24 @@ public:
             }
         }
         add<View>()->style().flex(1);
-        // The badge and the huddle pill (in that order, last) are made the
-        // first time they show: most rows never need either.
+        // An unsent draft: a pen where the "×" goes (Slack's), its text the tooltip.
+        pen = add<HeaderButton>(Icon::Edit3, "");
+        pen->style().margins(6, 0, 0, 0);
+        pen->setVisible(false);
+        pen->onClick = [this] { onClick(); };
+        // DMs, group DMs and apps: "×" on hover closes (hides) the
+        // conversation, as the menu's Leave does; its next message brings it back.
+        if (cv.isDirect() && !sb._ctx.backend.isAgentSession(c)) {
+            close = add<HeaderButton>(Icon::X, tr("Close"));
+            close->style().margins(6, 0, 0, 0);
+            close->setVisible(false);
+            close->onClick = [this] {
+                if (sidebar._menus)
+                    sidebar._menus->run(Menus::kLeave, conv);
+            };
+        }
+        // The badge and the huddle pill are made the first time they show:
+        // most rows never need either.
         onClick = [this] {
             if (sidebar._ctx.openConversation)
                 sidebar._ctx.openConversation(conv);
@@ -639,6 +671,24 @@ public:
         refreshPresence();
         if (count > 0 || dot || badge)
             makeBadge()->set(count, count == 0 && dot);
+        // A draft shows its pen (the open conversation's is in the composer);
+        // else hovered, the "×" takes the badge's place.
+        const model::Store::Draft *draft = sel ? nullptr : store.draft(conv, 0);
+        pen->setVisible(draft);
+        if (draft) {
+            std::string              text;
+            std::vector<uint16_t>    fmt;
+            std::vector<std::string> links;
+            rich::fromHtml(draft->html, &text, &fmt, &links);
+            std::replace(text.begin(), text.end(), '\n', ' ');
+            text = utf8::ellipsize(str::trim(text), 60);
+            pen->setTooltip(text.empty() ? tr("Draft") : i18n::arg(tr("Draft “%1”"), text));
+        }
+        const bool closing = close && hovered() && !draft;
+        if (close)
+            close->setVisible(closing);
+        if (closing && badge)
+            badge->setVisible(false);
         // A live huddle: who is in it and how many (no count before anyone joined).
         const bool live = caps.huddles && cv.huddleActive;
         if (live || huddle)
@@ -665,6 +715,9 @@ public:
     Label         *you     = nullptr;
     CountBadge    *badge   = nullptr;
     HuddlePill    *huddle  = nullptr;
+    HeaderButton  *close   = nullptr; // DMs and apps: shown on hover
+    HeaderButton  *pen     = nullptr; // shown while it has a draft
+    ui::View      *status  = nullptr; // a DM peer's status emoji
     SectionHeader *section = nullptr;
     size_t         base    = 0; // its place in the section as listed (before the sort)
     bool           unread = false, dot = false;
@@ -793,6 +846,24 @@ Sidebar::Sidebar(screens::Context &ctx, Avatars &avatars) : _ctx(ctx), _avatars(
                 break;
             const auto &cv = _ctx.store().conversation(ch.conv);
             ConvRow    *r  = rowFor(ch.conv);
+            // A closed DM or app opened again (its next message, or opened):
+            // to the top of its section.
+            if (ch.conv < _wasMember.size()) {
+                if (!_wasMember[ch.conv] && cv.member && cv.isDirect() && !cv.id.empty()) {
+                    _reopened[cv.id] = _ctx.backend.nowSecs();
+                    if (onVisitedChanged)
+                        onVisitedChanged();
+                }
+                // Closed here: remembered, so a roster reload that lists it
+                // open again does not bring it back. shortcut: a close the
+                // service refused stays hidden here until its next message.
+                if (_wasMember[ch.conv] && !cv.member && cv.isDirect() && !cv.id.empty()) {
+                    _closed[cv.id] = _ctx.backend.nowSecs();
+                    if (onVisitedChanged)
+                        onVisitedChanged();
+                }
+                _wasMember[ch.conv] = cv.member;
+            }
             // Under unreads-only a row comes or goes when its bold state
             // flips (the selected row and Starred stay regardless).
             const bool  filterFlip =
@@ -860,6 +931,23 @@ bool Sidebar::isApp(const model::Conversation &c) const {
 
 void Sidebar::setVisited(std::unordered_map<std::string, int64_t> stamps) {
     _visited = std::move(stamps);
+    rebuild();
+}
+
+void Sidebar::setReopened(VisitStamps stamps) {
+    _reopened = std::move(stamps);
+    rebuild();
+}
+
+model::Ts Sidebar::reopenedAt(ConvRef c) const {
+    if (c >= _ctx.store().conversationCount())
+        return 0;
+    const auto it = _reopened.find(_ctx.store().conversation(c).id);
+    return it == _reopened.end() ? model::Ts(0) : model::Ts(it->second) * 1000000;
+}
+
+void Sidebar::setClosed(VisitStamps stamps) {
+    _closed = std::move(stamps);
     rebuild();
 }
 
@@ -967,6 +1055,20 @@ void Sidebar::rebuild() {
     // The user's own sections, under Starred: each lists its conversations
     // in its own order, like Starred regardless of the filters, and takes
     // them out of the other sections (Starred too).
+    // Closed here and nothing newer since: not listed (the open one is).
+    bool       closedChanged = false;
+    const auto closedHere    = [&](ConvRef c) {
+        const auto &cv = store.conversation(c);
+        const auto  it = _closed.find(cv.id);
+        if (it == _closed.end())
+            return false;
+        if (tsSecs(cv.latest) > it->second) { // a message since: open again
+            _closed.erase(it);
+            closedChanged = true;
+            return false;
+        }
+        return c != _selected;
+    };
     const bool                        own  = caps.customSections;
     const auto                       &secs = store.sections();
     std::vector<std::vector<ConvRef>> custom(own ? secs.size() : 0);
@@ -977,12 +1079,16 @@ void Sidebar::rebuild() {
             if (c == kNoConv || inCustom[c])
                 continue;
             inCustom[c] = 1;
-            if (store.conversation(c).member && !deadDm(store, store.conversation(c)))
+            if (store.conversation(c).member && !deadDm(store, store.conversation(c)) &&
+                !closedHere(c))
                 custom[s].push_back(c);
         }
     for (ConvRef c = 0; c < store.conversationCount(); ++c) {
         const auto &cv = store.conversation(c);
-        if (!cv.member || deadDm(store, cv) || inCustom[c]) // left channels, closed or dead DMs
+        // left channels, closed or dead DMs
+        // The open DM is listed even while its reopening is under way.
+        if ((!cv.member && !(c == _selected && cv.isDirect())) || deadDm(store, cv) ||
+            inCustom[c] || closedHere(c))
             continue;
         if (cv.starred)
             lists[0].push_back(c);
@@ -997,6 +1103,17 @@ void Sidebar::rebuild() {
         else
             hiddenCh.push_back(c);
     }
+    if (closedChanged && onVisitedChanged)
+        onVisitedChanged();
+    _wasMember.resize(store.conversationCount());
+    for (ConvRef c = 0; c < store.conversationCount(); ++c)
+        _wasMember[c] = store.conversation(c).member;
+    // The reopened ones lead Direct messages and Agents & apps, latest first.
+    const auto reopened = [this](ConvRef c) { return reopenedAt(c); };
+    for (int s : {2, 3})
+        std::stable_sort(lists[s].begin(), lists[s].end(), [&](ConvRef a, ConvRef b) {
+            return reopened(a) > reopened(b);
+        });
     _hiddenChannels = _showAllChannels ? 0 : int(hiddenCh.size());
     if (_showAllChannels)
         lists[1].insert(lists[1].end(), hiddenCh.begin(), hiddenCh.end());
@@ -1212,8 +1329,6 @@ void Sidebar::sectionsSoon() {
 }
 
 void Sidebar::resortSoon() {
-    if (_sorts.empty())
-        return;
     _resort = true;
     sectionsSoon();
 }
@@ -1249,9 +1364,10 @@ std::vector<size_t> Sidebar::sortedOrder(SectionSort sort, const std::vector<Con
     for (size_t i = 0; i < rows.size(); ++i) {
         const auto &cv = store.conversation(rows[i]);
         keys[i].unread = sort.unreadsFirst && paintsUnread(cv);
-        if (sort.by == SectionSort::By::Recent)
-            keys[i].recent = std::max(cv.latest, cv.lastRead);
-        else if (sort.by == SectionSort::By::Alpha)
+        if (sort.by == SectionSort::By::Recent) {
+            // Reopened counts as activity.
+            keys[i].recent = std::max({cv.latest, cv.lastRead, reopenedAt(rows[i])});
+        } else if (sort.by == SectionSort::By::Alpha)
             keys[i].name = utf8::foldCase(store.displayName(rows[i]));
     }
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
@@ -1277,7 +1393,7 @@ std::string SectionSort::encode() const {
     std::string out = by == By::Alpha ? "alpha" : by == By::Recent ? "recent" : "";
     if (unreadsFirst)
         out += out.empty() ? "unreads" : ",unreads";
-    return out;
+    return out.empty() ? "listed" : out; // a plain one is kept where it is not the default
 }
 
 SectionSort SectionSort::decode(std::string_view s) {
@@ -1308,13 +1424,22 @@ std::string Sidebar::sectionKey(int kind, const std::string &id) {
     return {};
 }
 
+// Like Slack: direct messages and apps most recent first, the rest as listed.
+SectionSort Sidebar::defaultSort(const std::string &key) {
+    return key == "#direct" || key == "#apps" ? SectionSort{SectionSort::By::Recent}
+                                              : SectionSort{};
+}
+
 SectionSort Sidebar::sortOf(const SectionHeader *h) const {
-    const auto it = _sorts.find(sectionKey(h->kind, h->sectionId));
-    return it == _sorts.end() ? SectionSort{} : it->second;
+    const std::string key = sectionKey(h->kind, h->sectionId);
+    const auto        it  = _sorts.find(key);
+    return it == _sorts.end() ? defaultSort(key) : it->second;
 }
 
 void Sidebar::setSorts(Sorts sorts) {
-    std::erase_if(sorts, [](const auto &e) { return e.first.empty() || e.second.plain(); });
+    std::erase_if(sorts, [](const auto &e) {
+        return e.first.empty() || e.second == defaultSort(e.first);
+    });
     if (sorts == _sorts)
         return;
     _sorts = std::move(sorts);
@@ -1323,7 +1448,7 @@ void Sidebar::setSorts(Sorts sorts) {
 
 void Sidebar::setSort(const std::string &key, SectionSort sort) {
     Sorts next = _sorts;
-    if (sort.plain())
+    if (sort == defaultSort(key))
         next.erase(key);
     else
         next[key] = sort;
@@ -1634,6 +1759,7 @@ void Sidebar::select(ConvRef conv) {
     if (conv < _ctx.store().conversationCount()) { // a visit keeps it relevant for the whole window
         if (const std::string &id = _ctx.store().conversation(conv).id; !id.empty()) {
             _visited[id] = _ctx.backend.nowSecs();
+            _closed.erase(id); // opened again
             if (onVisitedChanged)
                 onVisitedChanged();
         }
@@ -1700,6 +1826,10 @@ Sidebar::RowState Sidebar::rowState(ConvRef conv) const {
     s.badge    = r->count;
     s.selected = r->checked();
     s.huddle   = r->huddleCount;
+    if (r->status)
+        s.status = r->status->tooltip();
+    if (r->pen->visible())
+        s.draft = r->pen->tooltip();
     return s;
 }
 
@@ -1719,6 +1849,14 @@ bool Sidebar::joinHuddle(ConvRef conv) {
     return true;
 }
 
+bool Sidebar::closeRow(ConvRef conv) {
+    ConvRow *r = rowFor(conv);
+    if (!r || !r->close)
+        return false;
+    r->close->onClick();
+    return true;
+}
+
 int Sidebar::attentionCount() const {
     return workspaceAttention(_ctx.store(), _filters.defaultLevel, _ctx.backend.nowSecs())
         .important;
@@ -1728,8 +1866,8 @@ Attention workspaceAttention(const model::Store &st, model::NotifyLevel fallback
     Attention a;
     for (ConvRef c = 0; c < st.conversationCount(); ++c) {
         const auto &cv = st.conversation(c);
-        if (!cv.member || (cv.latest && tsSecs(cv.latest) < nowSecs - kMaxNotifyAgeSecs))
-            continue; // left or closed; or all of it older than the notification window
+        if (!cv.member)
+            continue; // unread activity persists until read, even when banners would be too old
         const model::NotifyLevel level = cv.effectiveNotify(fallback);
         if (level == model::NotifyLevel::Nothing)
             continue;
@@ -1739,7 +1877,7 @@ Attention workspaceAttention(const model::Store &st, model::NotifyLevel fallback
             a.important += int(cv.unread);
         else {
             a.important += int(cv.mentions);
-            a.unread = a.unread || (level == model::NotifyLevel::All && cv.unread > cv.mentions);
+            a.unread = a.unread || cv.unread > cv.mentions;
         }
     }
     return a;

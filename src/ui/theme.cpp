@@ -258,7 +258,6 @@ constexpr FontRole kFonts[] = {
     {13.2f, text::Weight::Regular, false},  // YouLabel
     {10.1f, text::Weight::Bold, false},     // TileBold
     {18, text::Weight::Semibold, false},    // HeaderTitle
-    {16, text::Weight::Semibold, false},    // UnifiedTitle
     {13, text::Weight::Bold, false},        // TabBold
     {10, text::Weight::Regular, false},     // Tiny
     {11, text::Weight::Semibold, false},    // PlateName
@@ -335,8 +334,8 @@ constexpr Spec kSpecs[] = {
 };
 constexpr Color kDarkInk = 0xff1d1c1d, kWhite = 0xffffffff;
 
-Palette       g_palette[2] = {Palette::Purple, Palette::Charcoal};
-CustomPalette g_custom;
+Palette       g_palette[2] = {Palette::Custom, Palette::Custom};
+CustomPalette g_custom     = raspberryBeret();
 PaletteColors g_cache[2];
 bool          g_cached[2] = {false, false};
 
@@ -430,7 +429,7 @@ PaletteColors paletteColors(Palette p, bool dark) {
     const bool    light  = lightness(s.rail) > 0.5f; // a pale rail takes dark ink
     PaletteColors c;
     c.rail    = s.rail;
-    c.sidebar = mix(s.rail, kWhite, dark ? 0.03f : 0.12f);
+    c.sidebar = mix(s.rail, kWhite, custom && light && !dark ? 0.90f : dark ? 0.03f : 0.12f);
     c.hover   = mix(s.rail, kWhite, dark ? 0.10f : 0.24f);
     c.bubble  = s.bubble;
     c.pill    = s.pill;
@@ -463,6 +462,7 @@ PaletteColors paletteColors(Palette p, bool dark) {
     }
     c.titleBar        = custom && g_custom.titleBarBg ? g_custom.titleBarBg : c.rail;
     c.titleBarControl = custom && g_custom.titleBarText ? g_custom.titleBarText : c.textDim;
+    c.gradientEnd     = custom && light ? withLightness(g_custom.highlight1, 0.78f) : s.rail;
     return c;
 }
 

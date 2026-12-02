@@ -339,15 +339,33 @@ void CocoaApp::pump(int timeoutMs) {
                                            dequeue:YES];
         --_waiting;
         // Drain what else is queued without blocking, bounded so a flood of
-        // motion cannot keep pump() from returning.
+        // motion cannot keep pump() from returning. Coalesce consecutive
+        // MouseMoved events on the same window/modifiers while keeping ordering
+        // across every other event type (clicks, enters/leaves, drags, keys).
+        NSEvent *pendingMove = nil;
+        auto     flushMove   = [&] {
+            if (pendingMove) {
+                dispatch(pendingMove);
+                pendingMove = nil;
+            }
+        };
         for (int n = 0; ev; ev = [NSApp nextEventMatchingMask:NSEventMaskAny
                                                     untilDate:NSDate.distantPast
                                                        inMode:NSDefaultRunLoopMode
                                                       dequeue:YES]) {
-            dispatch(ev);
+            if (ev.type == NSEventTypeMouseMoved) {
+                if (pendingMove && (pendingMove.window != ev.window ||
+                                    pendingMove.modifierFlags != ev.modifierFlags))
+                    flushMove();
+                pendingMove = ev;
+            } else {
+                flushMove();
+                dispatch(ev);
+            }
             if (++n == 64)
                 break;
         }
+        flushMove();
         // The CF sources normally ran all of this already; calling in again
         // is idempotent and keeps pump() honest if the run loop was in
         // another mode when they fired.
@@ -361,6 +379,10 @@ void CocoaApp::pump(int timeoutMs) {
 void CocoaApp::dispatch(NSEvent *ev) {
     if (isWake(ev))
         return;
+#ifdef PLAT_TEST_HOOKS
+    if (testDispatchObserver)
+        testDispatchObserver(ev);
+#endif
     const bool key = ev.type == NSEventTypeKeyDown || ev.type == NSEventTypeKeyUp ||
                      ev.type == NSEventTypeFlagsChanged;
     if (key && ev.window && ev.window != NSApp.keyWindow) {
@@ -565,13 +587,26 @@ bool CocoaApp::openUrl(std::string_view url) {
     }
 }
 
-void CocoaApp::setBadgeCount(int count) {
+bool CocoaApp::revealFile(std::string_view path) {
+    @autoreleasepool {
+        NSString *s = nsString(path);
+        if (!s.length || ![NSFileManager.defaultManager fileExistsAtPath:s])
+            return false;
+        // A Finder window on its folder with it selected.
+        [NSWorkspace.sharedWorkspace
+            activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:s] ]];
+        return true;
+    }
+}
+
+void CocoaApp::setBadgeCount(int count, bool unread) {
     ensureLaunched(); // the Dock tile only exists once we are in the Dock
     // Plain AppKit, no permission needed (unlike UNUserNotificationCenter's
     // badge); the Dock hides it when the user turned "Badge app icon" off.
     // The tile outlives the process, so an app should clear it before it
     // quits or the count sticks to the Dock icon.
-    NSApp.dockTile.badgeLabel = count > 0 ? [NSString stringWithFormat:@"%d", count] : nil;
+    NSApp.dockTile.badgeLabel = count > 0 ? [NSString stringWithFormat:@"%d", count]
+                                         : unread ? @"•" : nil;
 }
 
 void CocoaApp::onThemeChanged() {
@@ -846,6 +881,10 @@ bool CocoaApp::injectPhasedScroll(Window &win, double dx, double dy, ScrollPhase
 int CocoaApp::badgeCount() {
     NSString *label = NSApp.dockTile.badgeLabel;
     return label.length ? int(label.integerValue) : 0;
+}
+
+bool CocoaApp::badgeUnread() {
+    return [NSApp.dockTile.badgeLabel isEqualToString:@"•"];
 }
 
 bool CocoaApp::readPixel(Window &win, int x, int y, uint32_t *argb) {

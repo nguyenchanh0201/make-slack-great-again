@@ -133,6 +133,7 @@ private:
     void     build(float width);
     // The link under a local point (0: none) and its cell (window coordinates).
     uint32_t linkAt(ui::PointF local, ui::RectF *cell = nullptr) const;
+    uint32_t linkAtRaw(ui::PointF local, ui::RectF *cell = nullptr) const;
 
     Context                                       &_ctx;
     std::vector<std::vector<std::string>>          _cells;
@@ -147,7 +148,9 @@ private:
     std::unique_ptr<text::Layout>                  _pillText;
     float                                          _builtW   = -1;
     uint32_t                                       _textSize = 0, _selFrom = 0, _selTo = 0;
+    ui::PointF                                     _hitPos{};
     bool                                           _overPill = false, _selectable = false;
+    bool                                           _hitHand = false, _hitValid = false;
 };
 
 } // namespace screens

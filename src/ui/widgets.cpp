@@ -140,13 +140,26 @@ void Label::setRichText(text::AttributedText t) {
 void Label::setUnderlinedLink(uint32_t linkId) {
     if (linkId == _underlinedLink)
         return;
-    _underlinedLink = linkId;
+    const uint32_t prev = _underlinedLink;
+    _underlinedLink     = linkId;
     if (_rich) { // paint time only: the shaped layouts stay
         if (_layout)
             _layout->setUnderlinedLink(linkId);
         if (_x && _x->alt)
             _x->alt->setUnderlinedLink(linkId);
-        update();
+        if (!_layout || _layout->truncated()) {
+            update();
+            return;
+        }
+        const PointF o   = textOrigin();
+        const float  pad = std::max(3.f, float(paintOutset()));
+        for (const text::Span &sp : _rich->spans) {
+            const uint32_t id = sp.style.linkId;
+            if (!id || (id != prev && id != linkId))
+                continue;
+            for (const RectF &r : _layout->selectionRects(sp.start, sp.end))
+                update({o.x + r.x - pad, o.y + r.y - pad, r.w + 2 * pad, r.h + 2 * pad});
+        }
     }
 }
 
@@ -291,8 +304,11 @@ void Label::paint(gfx::Painter &p) {
         return;
     // A message selection: the system highlight, the text on it white
     // (mention pills lose their fill), from the same shaping.
+    const RectF clip = p.clipBounds();
     for (RectF r : _layout->selectionRects(_x->from, _x->to)) {
         const RectF rr{r.x + o.x, r.y + o.y, r.w, r.h};
+        if (!overlaps(rr, clip))
+            continue;
         p.save();
         p.clipRect(rr);
         p.fillRect(rr, systemHighlight());
@@ -540,6 +556,8 @@ void Button::setLabel(std::string s) {
 }
 
 void Button::setIcon(gfx::Icon icon) {
+    if (_icon == uint16_t(icon))
+        return;
     _icon = uint16_t(icon);
     update();
 }

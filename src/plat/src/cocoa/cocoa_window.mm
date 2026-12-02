@@ -20,6 +20,46 @@ using plat::cocoa::CocoaWindow;
 
 namespace {
 
+static bool isSurrogateLow(unichar c) {
+    return c >= 0xDC00 && c <= 0xDFFF;
+}
+static bool isSurrogateHigh(unichar c) {
+    return c >= 0xD800 && c <= 0xDBFF;
+}
+
+static NSUInteger utf16LengthOfUtf8(std::string_view u8) {
+    if (u8.empty())
+        return 0;
+    NSString *s = [[NSString alloc] initWithBytes:u8.data()
+                                           length:u8.size()
+                                         encoding:NSUTF8StringEncoding];
+    return s ? s.length : 0;
+}
+
+static NSInteger utf8OffsetFromUtf16(NSString *s, NSUInteger u16) {
+    if (!s || u16 == 0)
+        return 0;
+    if (u16 >= s.length)
+        return (NSInteger)[s lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (isSurrogateLow([s characterAtIndex:u16]) && isSurrogateHigh([s characterAtIndex:u16 - 1]))
+        return -1; // splits surrogate pair
+    NSString *prefix = [s substringToIndex:u16];
+    return (NSInteger)[prefix lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+}
+
+static NSUInteger utf16OffsetFromUtf8(std::string_view u8, uint32_t byteOffset) {
+    if (byteOffset == 0)
+        return 0;
+    if (byteOffset >= u8.size())
+        return utf16LengthOfUtf8(u8);
+    if ((uint8_t(u8[byteOffset]) & 0xC0) == 0x80)
+        return NSNotFound; // splits UTF-8
+    NSString *prefix = [[NSString alloc] initWithBytes:u8.data()
+                                                length:byteOffset
+                                              encoding:NSUTF8StringEncoding];
+    return prefix ? prefix.length : NSNotFound;
+}
+
 // UTF-8 byte length of the first `utf16` code units of s — preedit cursor
 // offsets are bytes in plat but NSRange counts UTF-16 units.
 int utf8Offset(NSString *s, NSUInteger utf16) {
@@ -69,14 +109,30 @@ constexpr NSEventModifierFlags kDevLCtrl = 0x0001, kDevLShift = 0x0002, kDevRShi
 
 // ── Content view ────────────────────────────────────────────────────────────
 
+struct PendingTextEvent {
+    plat::Event                       event;
+    std::optional<plat::TextDocument> document;
+};
+
 @implementation PlatView {
     NSTrackingArea          *_tracking;
-    NSMutableString         *_marked; // current preedit, nil when none
-    NSRange                  _markedSel;
+    bool                     _hasDoc;
+    std::string              _docText;
+    uint32_t                 _docAnchor;
+    uint32_t                 _docCaret;
+    bool                     _hasMarked;
+    std::string              _markedText;
+    plat::TextRange          _markedRepl;
+    plat::TextRange          _markedSel;
     // State of the key event being run through interpretKeyEvents:
     bool                     _inKeyDown;
     bool                     _imeTouched;
-    std::vector<std::string> _pendingText;
+    bool                     _commandCalled;
+    SEL                      _commandSelector;
+    std::vector<PendingTextEvent>     _pendingEvents;
+    uint64_t                          _documentGeneration;
+    bool                              _checkingDocument;
+    std::optional<plat::TextDocument> _expectedDocument;
     bool                     _keyDownSent[128];
     // The offered MIME types of the drag over us, kept for the moves that
     // follow: valid while the drag (sequence number) and the pasteboard
@@ -85,6 +141,20 @@ constexpr NSEventModifierFlags kDevLCtrl = 0x0001, kDevLShift = 0x0002, kDevRShi
     NSInteger                _dropSeq;
     NSInteger                _dropChange;
     bool                     _dropKnown;
+}
+
+- (void)sendTextEvent:(plat::Event)e {
+    if (_inKeyDown) {
+        std::optional<plat::TextDocument> document;
+        if (_hasDoc) {
+            document = plat::TextDocument{_docText, _docAnchor, _docCaret, std::nullopt};
+            if (_hasMarked)
+                document->composition = plat::TextComposition{_markedRepl, _markedText, _markedSel};
+        }
+        _pendingEvents.push_back({std::move(e), std::move(document)});
+    } else if (_owner) {
+        _owner->emit(e);
+    }
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -402,22 +472,44 @@ constexpr NSEventModifierFlags kDevLCtrl = 0x0001, kDevLShift = 0x0002, kDevRShi
     // so the order stays KeyDown → TextInput. A key the IME is composing with
     // (dead key, Kana, Pinyin, the Enter that commits a candidate) is the
     // IME's, not the app's: it gets no KeyDown, or Enter would also send.
-    const bool hadMarked = _marked != nil;
-    _inKeyDown           = true;
-    _imeTouched          = false;
-    _pendingText.clear();
+    const bool hadMarked = _hasMarked;
+    const uint64_t generation       = _documentGeneration;
+    const auto     originalDocument = _owner->textInput.document;
+    _inKeyDown       = true;
+    _imeTouched      = false;
+    _commandCalled   = false;
+    _commandSelector = nil;
+    _pendingEvents.clear();
     [self interpretKeyEvents:@[ ev ]];
     _inKeyDown = false;
-    if (!hadMarked && !_imeTouched && _marked == nil) {
+    if (_commandCalled && _commandSelector == @selector(cancelOperation:)) {
+        if (_hasMarked) {
+            Event cancelEvent{.type = EventType::TextPreedit, .compositionEnd = plat::CompositionEnd::Cancel};
+            _hasMarked = false;
+            _markedText.clear();
+            [self.inputContext discardMarkedText];
+            if (_owner)
+                _owner->emit(cancelEvent);
+        }
+    } else if (!_imeTouched && (!hadMarked || _pendingEvents.empty())) {
         if (vk < 128)
             _keyDownSent[vk] = true;
+        _expectedDocument = originalDocument;
+        _checkingDocument = true;
         _owner->emit([self keyEvent:ev type:EventType::KeyDown]);
+        _checkingDocument = false;
     }
-    auto pending = std::move(_pendingText);
-    _pendingText.clear();
-    for (auto &t : pending)
-        if (_owner)
-            _owner->emit({.type = EventType::TextInput, .text = std::move(t)});
+    auto pending = std::move(_pendingEvents);
+    _pendingEvents.clear();
+    for (auto &pe : pending) {
+        if (!_owner || generation != _documentGeneration)
+            break;
+        _expectedDocument = std::move(pe.document);
+        _checkingDocument = true;
+        _owner->emit(pe.event);
+        _checkingDocument = false;
+    }
+    _expectedDocument.reset();
 }
 
 - (void)keyUp:(NSEvent *)ev {
@@ -497,88 +589,296 @@ constexpr NSEventModifierFlags kDevLCtrl = 0x0001, kDevLShift = 0x0002, kDevRShi
 
 // ── NSTextInputClient ───────────────────────────────────────────────────────
 
-- (void)emitPreedit {
-    if (!_owner)
+- (void)updateDocumentState:(const plat::TextInputState &)s {
+    if (_checkingDocument && s.document != _expectedDocument)
+        ++_documentGeneration; // an authoritative edit invalidates the rest of this key's batch
+    if (!s.enabled || !s.document) {
+        _hasDoc    = false;
+        _hasMarked = false;
+        _docText.clear();
+        _markedText.clear();
         return;
-    Event e{.type = EventType::TextPreedit};
-    if (_marked) {
-        e.text = _marked.UTF8String;
-        if (_markedSel.location != NSNotFound) {
-            e.preeditCursorBegin = utf8Offset(_marked, _markedSel.location);
-            e.preeditCursorEnd   = utf8Offset(_marked, NSMaxRange(_markedSel));
-        }
     }
-    _owner->emit(e);
+    _hasDoc    = true;
+    _docText   = s.document->text;
+    _docAnchor = s.document->anchor;
+    _docCaret  = s.document->caret;
+    if (s.document->composition) {
+        _hasMarked  = true;
+        _markedRepl = s.document->composition->replacement;
+        _markedText = s.document->composition->text;
+        _markedSel  = s.document->composition->selection;
+    } else {
+        _hasMarked  = false;
+        _markedText.clear();
+        _markedRepl = {_docCaret, _docCaret};
+        _markedSel  = {0, 0};
+    }
+}
+
+struct EffectiveState {
+    NSString   *effStr;
+    NSRange     markedRange;
+    NSRange     selectedRange;
+    NSUInteger  prefixU16Len;
+    NSUInteger  markedU16Len;
+    uint32_t    cReplBegin;
+    uint32_t    cReplEnd;
+};
+
+struct NativeReplacement {
+    plat::TextRange range;
+    std::string     text;
+    uint32_t        prefixBytes;
+};
+
+// Include the marked span in the transaction, retaining any committed gap to the edit.
+static std::optional<NativeReplacement>
+replaceEffectiveText(const EffectiveState &st, bool marked, NSRange range, std::string_view text) {
+    if (range.location > st.effStr.length || range.length > st.effStr.length - range.location)
+        return std::nullopt;
+    const NSUInteger end = NSMaxRange(range);
+    const NSUInteger begin =
+        marked ? std::min(range.location, st.markedRange.location) : range.location;
+    const NSUInteger finish = marked ? std::max(end, NSMaxRange(st.markedRange)) : end;
+    const NSInteger  a      = utf8OffsetFromUtf16(st.effStr, begin);
+    const NSInteger  b      = utf8OffsetFromUtf16(st.effStr, finish);
+    const NSInteger  r0     = utf8OffsetFromUtf16(st.effStr, range.location);
+    const NSInteger  r1     = utf8OffsetFromUtf16(st.effStr, end);
+    if (a < 0 || b < 0 || r0 < 0 || r1 < 0)
+        return std::nullopt;
+    const std::string effective(st.effStr.UTF8String);
+    const uint32_t    c0 = marked && begin == st.markedRange.location ? st.cReplBegin : uint32_t(a);
+    const NSInteger   markedEnd =
+        marked ? utf8OffsetFromUtf16(st.effStr, NSMaxRange(st.markedRange)) : 0;
+    const uint32_t c1 = marked ? st.cReplEnd + uint32_t(b - markedEnd) : uint32_t(b);
+    return NativeReplacement{
+        {c0, c1},
+        effective.substr(a, r0 - a) + std::string(text) + effective.substr(r1, b - r1),
+        uint32_t(r0 - a)
+    };
+}
+
+- (EffectiveState)currentEffectiveState {
+    EffectiveState st{};
+    st.markedRange   = NSMakeRange(NSNotFound, 0);
+    st.selectedRange = NSMakeRange(0, 0);
+    if (!_hasDoc) {
+        if (_hasMarked && !_markedText.empty()) {
+            st.effStr       = [NSString stringWithUTF8String:_markedText.c_str()];
+            st.markedRange  = NSMakeRange(0, st.effStr ? st.effStr.length : 0);
+            st.markedU16Len = st.markedRange.length;
+        }
+        return st;
+    }
+    if (_hasMarked) {
+        st.cReplBegin = _markedRepl.begin;
+        st.cReplEnd   = _markedRepl.end;
+        if (st.cReplBegin > _docText.size())
+            st.cReplBegin = uint32_t(_docText.size());
+        if (st.cReplEnd < st.cReplBegin || st.cReplEnd > _docText.size())
+            st.cReplEnd = uint32_t(_docText.size());
+        std::string prefix = _docText.substr(0, st.cReplBegin);
+        std::string suffix = _docText.substr(st.cReplEnd);
+        std::string total  = prefix + _markedText + suffix;
+        st.effStr          = [NSString stringWithUTF8String:total.c_str()];
+        if (!st.effStr)
+            st.effStr = @"";
+        st.prefixU16Len = utf16LengthOfUtf8(prefix);
+        st.markedU16Len = utf16LengthOfUtf8(_markedText);
+        st.markedRange  = NSMakeRange(st.prefixU16Len, st.markedU16Len);
+        NSUInteger selStart = utf16OffsetFromUtf8(_markedText, _markedSel.begin);
+        if (selStart == NSNotFound)
+            selStart = st.markedU16Len;
+        NSUInteger selEnd = utf16OffsetFromUtf8(_markedText, _markedSel.end);
+        if (selEnd == NSNotFound || selEnd < selStart)
+            selEnd = selStart;
+        st.selectedRange = NSMakeRange(st.prefixU16Len + selStart, selEnd - selStart);
+    } else {
+        st.cReplBegin = _docCaret;
+        st.cReplEnd   = _docCaret;
+        st.effStr     = [NSString stringWithUTF8String:_docText.c_str()];
+        if (!st.effStr)
+            st.effStr = @"";
+        uint32_t a = std::min(_docAnchor, _docCaret);
+        uint32_t b = std::max(_docAnchor, _docCaret);
+        NSUInteger u16A = utf16OffsetFromUtf8(_docText, a);
+        NSUInteger u16B = utf16OffsetFromUtf8(_docText, b);
+        if (u16A != NSNotFound && u16B != NSNotFound)
+            st.selectedRange = NSMakeRange(u16A, u16B - u16A);
+        else
+            st.selectedRange = NSMakeRange(0, 0);
+    }
+    return st;
 }
 
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
-    if (!_owner)
+    NSString *rawStr = plainString(string);
+    std::string text = filteredText(rawStr);
+
+    if (!_hasDoc) {
+        _hasMarked = false;
+        _markedText.clear();
+        if (text.empty() && replacementRange.location == NSNotFound)
+            return;
+        Event e{.type = EventType::TextInput, .text = text};
+        [self sendTextEvent:std::move(e)];
         return;
-    if (_marked) { // a commit ends the composition
-        _marked = nil;
-        [self emitPreedit];
     }
-    std::string t = filteredText(plainString(string));
-    if (t.empty())
+
+    EffectiveState st = [self currentEffectiveState];
+    NSRange targetRange = replacementRange;
+    if (targetRange.location == NSNotFound)
+        targetRange = _hasMarked ? st.markedRange : st.selectedRange;
+
+    auto edit = replaceEffectiveText(st, _hasMarked, targetRange, text);
+    if (!edit)
         return;
-    if (_inKeyDown)
-        _pendingText.push_back(std::move(t));
-    else // character palette, dictation, …
-        _owner->emit({.type = EventType::TextInput, .text = std::move(t)});
+    const uint32_t cursor = edit->prefixBytes + uint32_t(text.size());
+    _docText.replace(edit->range.begin, edit->range.end - edit->range.begin, edit->text);
+    _docCaret = _docAnchor = edit->range.begin + cursor;
+    _hasMarked = false;
+    _markedText.clear();
+
+    Event e{.type = EventType::TextInput, .text = std::move(edit->text)};
+    e.textReplacement = edit->range;
+    e.textSelection   = plat::TextRange{cursor, cursor};
+    [self sendTextEvent:std::move(e)];
 }
 
 - (void)setMarkedText:(id)string
         selectedRange:(NSRange)selectedRange
      replacementRange:(NSRange)replacementRange {
-    NSString *s = plainString(string);
     _imeTouched = true;
-    _marked     = s.length ? [s mutableCopy] : nil;
-    _markedSel  = selectedRange;
-    [self emitPreedit];
+    NSString *rawStr = plainString(string);
+    std::string newText = rawStr.length ? std::string(rawStr.UTF8String) : std::string();
+
+    if (!_hasDoc) {
+        _hasMarked  = true;
+        _markedText = newText;
+        Event e{.type = EventType::TextPreedit, .text = newText};
+        if (selectedRange.location != NSNotFound) {
+            e.preeditCursorBegin = utf8Offset(rawStr, selectedRange.location);
+            e.preeditCursorEnd   = utf8Offset(rawStr, NSMaxRange(selectedRange));
+        }
+        [self sendTextEvent:std::move(e)];
+        return;
+    }
+
+    EffectiveState st = [self currentEffectiveState];
+    NSRange targetRange = replacementRange;
+    if (targetRange.location == NSNotFound)
+        targetRange = _hasMarked ? st.markedRange : st.selectedRange;
+
+    auto edit = replaceEffectiveText(st, _hasMarked, targetRange, newText);
+    if (!edit)
+        return;
+    uint32_t curBegin = edit->prefixBytes + uint32_t(newText.size()), curEnd = curBegin;
+    if (selectedRange.location != NSNotFound) {
+        if (selectedRange.location > rawStr.length ||
+            selectedRange.length > rawStr.length - selectedRange.location)
+            return;
+        NSInteger s0 = utf8OffsetFromUtf16(rawStr, selectedRange.location);
+        NSInteger s1 = utf8OffsetFromUtf16(rawStr, NSMaxRange(selectedRange));
+        if (s0 < 0 || s1 < 0)
+            return;
+        curBegin = edit->prefixBytes + uint32_t(s0);
+        curEnd   = edit->prefixBytes + uint32_t(s1);
+    }
+    _hasMarked  = true;
+    _markedText = std::move(edit->text);
+    _markedRepl = edit->range;
+    _markedSel = {curBegin, curEnd};
+
+    Event e{.type = EventType::TextPreedit, .text = _markedText};
+    e.textReplacement    = _markedRepl;
+    e.preeditCursorBegin = int(curBegin);
+    e.preeditCursorEnd   = int(curEnd);
+    [self sendTextEvent:std::move(e)];
 }
 
 - (void)unmarkText {
-    // The input context tells us the composition is over; whatever it wants
-    // committed arrives through insertText:, so only the preedit ends here.
-    if (!_marked)
+    if (!_hasMarked)
         return;
-    _marked = nil;
-    [self emitPreedit];
+    _imeTouched = true;
+    if (_hasDoc) {
+        _docText.replace(_markedRepl.begin, _markedRepl.end - _markedRepl.begin, _markedText);
+        _docAnchor = _markedRepl.begin + _markedSel.begin;
+        _docCaret  = _markedRepl.begin + _markedSel.end;
+    }
+    _hasMarked  = false;
+    Event e{.type = EventType::TextPreedit, .compositionEnd = plat::CompositionEnd::Commit};
+    _markedText.clear();
+    [self sendTextEvent:std::move(e)];
 }
 
 - (void)discardComposition {
-    if (!_marked)
+    ++_documentGeneration;
+    _hasDoc = false;
+    _docText.clear();
+    _pendingEvents.clear();
+    if (!_hasMarked)
         return;
+    _hasMarked = false;
+    _markedText.clear();
     [self.inputContext discardMarkedText];
-    _marked = nil;
-    [self emitPreedit];
+    Event e{.type = EventType::TextPreedit, .compositionEnd = plat::CompositionEnd::Cancel};
+    if (_owner)
+        _owner->emit(e);
 }
 
 - (BOOL)hasMarkedText {
-    return _marked != nil;
+    return _hasMarked && !_markedText.empty();
 }
+
 - (NSRange)markedRange {
-    return _marked ? NSMakeRange(0, _marked.length) : NSMakeRange(NSNotFound, 0);
+    EffectiveState st = [self currentEffectiveState];
+    return st.markedRange;
 }
-// plat does not expose the document to the IME (no reconversion); the
-// selection is an empty range at the end of the composition.
+
 - (NSRange)selectedRange {
-    return _marked ? _markedSel : NSMakeRange(0, 0);
+    EffectiveState st = [self currentEffectiveState];
+    return st.selectedRange;
 }
+
 - (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText {
     return @[];
 }
+
 - (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range
                                                 actualRange:(NSRangePointer)actualRange {
-    return nil;
+    if (actualRange)
+        *actualRange = NSMakeRange(NSNotFound, 0);
+    EffectiveState st = [self currentEffectiveState];
+    if (!st.effStr || st.effStr.length == 0)
+        return nil;
+    if (range.location >= st.effStr.length)
+        return nil;
+    NSRange actual = NSIntersectionRange(range, NSMakeRange(0, st.effStr.length));
+    if (actual.length == 0)
+        return nil;
+    if (actual.location > 0 && actual.location < st.effStr.length &&
+        isSurrogateLow([st.effStr characterAtIndex:actual.location]))
+        return nil;
+    if (NSMaxRange(actual) > 0 && NSMaxRange(actual) < st.effStr.length &&
+        isSurrogateLow([st.effStr characterAtIndex:NSMaxRange(actual)]))
+        return nil;
+    if (actualRange)
+        *actualRange = actual;
+    return [[NSAttributedString alloc] initWithString:[st.effStr substringWithRange:actual]];
 }
+
 - (NSUInteger)characterIndexForPoint:(NSPoint)point {
     return NSNotFound;
 }
 
 - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    if (actualRange)
+        *actualRange = NSMakeRange(NSNotFound, 0);
     if (!_owner || !self.window)
         return NSZeroRect;
+    if (actualRange)
+        *actualRange = [self selectedRange];
     const plat::Rect c        = _owner->textInput.caret;
     // The caret is logical px relative to the window = points in our flipped
     // view; the IME wants screen coordinates (bottom-left origin).
@@ -587,10 +887,9 @@ constexpr NSEventModifierFlags kDevLCtrl = 0x0001, kDevLShift = 0x0002, kDevRShi
     return [self.window convertRectToScreen:inWindow];
 }
 
-// Keys that map to editing commands (insertNewline:, deleteBackward:, …)
-// already reached the app as KeyDown; swallowing the selector also stops
-// NSResponder's default from beeping.
 - (void)doCommandBySelector:(SEL)selector {
+    _commandCalled   = true;
+    _commandSelector = selector;
 }
 
 // ── drag and drop: target ───────────────────────────────────────────────────
@@ -928,12 +1227,26 @@ constexpr NSEventModifierFlags kDevLCtrl = 0x0001, kDevLShift = 0x0002, kDevRShi
     if (_owner)
         _owner->stateMaybeChanged(); // zoom has no notification of its own
 }
+- (void)windowDidChangeScreen:(NSNotification *)n {
+    if (_owner) {
+        _owner->recreateDisplayLink();
+        _owner->requestFrame();
+    }
+}
+- (void)windowDidChangeScreenProfile:(NSNotification *)n {
+    if (_owner) {
+        _owner->recreateDisplayLink();
+        _owner->requestFrame();
+    }
+}
 - (void)windowDidChangeOcclusionState:(NSNotification *)n {
     // Display links stop while occluded; a Frame asked for meanwhile is
     // owed now.
-    if (_owner && (_owner->window.occlusionState & NSWindowOcclusionStateVisible) &&
-        _owner->framePending)
-        _owner->requestFrame();
+    if (_owner && (_owner->window.occlusionState & NSWindowOcclusionStateVisible)) {
+        _owner->recreateDisplayLink();
+        if (_owner->framePending)
+            _owner->requestFrame();
+    }
 }
 @end
 
@@ -1268,8 +1581,11 @@ void CocoaWindow::setTextInput(const TextInputState &s) {
     textInput             = s;
     if (!s.enabled)
         [view discardComposition];
-    else if (caretMoved)
-        [view.inputContext invalidateCharacterCoordinates]; // move the candidate window
+    else {
+        [view updateDocumentState:s];
+        if (caretMoved)
+            [view.inputContext invalidateCharacterCoordinates]; // move the candidate window
+    }
 }
 
 // ── painting ────────────────────────────────────────────────────────────────
@@ -1308,9 +1624,30 @@ void CocoaWindow::requestFrame() {
     startFrameClock();
 }
 
+void CocoaWindow::recreateDisplayLink() {
+    if (@available(macOS 14.0, *)) {
+        if (_displayLink) {
+            [(CADisplayLink *)_displayLink invalidate];
+            _displayLink = nil;
+        }
+        if (view && _frameTarget) {
+            CADisplayLink *link = [view displayLinkWithTarget:_frameTarget selector:@selector(tick:)];
+            if (link) {
+                [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+                link.paused  = !framePending;
+                _displayLink = link;
+            }
+        }
+    }
+}
+
 void CocoaWindow::startFrameClock() {
-    if (@available(macOS 14.0, *))
-        ((CADisplayLink *)_displayLink).paused = NO;
+    if (@available(macOS 14.0, *)) {
+        if (_displayLink)
+            ((CADisplayLink *)_displayLink).paused = NO;
+        else
+            recreateDisplayLink();
+    }
     // The display link does not tick for a window that is not on a live
     // display (screen asleep, locked session) or before macOS 14; the
     // fallback timer covers those so a requested Frame always arrives.
@@ -1366,6 +1703,49 @@ void copyRect(IOSurfaceRef dst, IOSurfaceRef src, plat::Rect r) {
         std::memcpy(rowAt(dst, y) + r.x, rowAt(src, y) + r.x, size_t(r.w) * 4);
 }
 
+bool containsRect(plat::Rect outer, plat::Rect inner) {
+    return inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.w <= outer.x + outer.w &&
+           inner.y + inner.h <= outer.y + outer.h;
+}
+
+bool touchesOrOverlaps(plat::Rect a, plat::Rect b) {
+    return a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h;
+}
+
+plat::Rect uniteRect(plat::Rect a, plat::Rect b) {
+    const int x0 = std::min(a.x, b.x), y0 = std::min(a.y, b.y);
+    const int x1 = std::max(a.x + a.w, b.x + b.w), y1 = std::max(a.y + a.h, b.y + b.h);
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+void addStaleRect(std::vector<plat::Rect> &stale, plat::Rect r) {
+    if (r.w <= 0 || r.h <= 0)
+        return;
+    for (;;) {
+        bool merged = false;
+        for (size_t i = 0; i < stale.size(); ++i) {
+            const plat::Rect s = stale[i];
+            if (containsRect(s, r))
+                return;
+            if (!touchesOrOverlaps(s, r))
+                continue;
+            const plat::Rect u  = uniteRect(s, r);
+            const int64_t    ua = int64_t(u.w) * u.h;
+            const int64_t    sa = int64_t(s.w) * s.h + int64_t(r.w) * r.h;
+            if (containsRect(r, s) || ua <= sa * 5 / 4) {
+                r        = u;
+                stale[i] = stale.back();
+                stale.pop_back();
+                merged = true;
+                break;
+            }
+        }
+        if (!merged)
+            break;
+    }
+    stale.push_back(r);
+}
+
 } // namespace
 
 // Painting goes straight into an IOSurface that the layer then shows, so a
@@ -1373,6 +1753,10 @@ void copyRect(IOSurfaceRef dst, IOSurfaceRef src, plat::Rect r) {
 // presented, not the whole window. The surface on screen is never written:
 // each frame paints into another one the window server no longer reads.
 Canvas CocoaWindow::beginPaint() {
+    return beginPaintOverwriting({});
+}
+
+Canvas CocoaWindow::beginPaintOverwriting(const std::vector<Rect> &willOverwrite) {
     const double s = scale();
     const Size   l = size();
     const int    w = std::max(1, int(std::lround(l.w * s))),
@@ -1420,27 +1804,36 @@ Canvas CocoaWindow::beginPaint() {
             return {};
 
         // Bring it up to date with the newest frame, so the canvas always
-        // holds what is on screen and a partial repaint is correct.
+        // holds what is on screen and a partial repaint is correct. Stale
+        // regions contained in `willOverwrite` will be overwritten immediately.
+        auto coveredByOverwrite = [&](Rect r) {
+            for (const Rect &ov : willOverwrite)
+                if (containsRect(ov, r))
+                    return true;
+            return false;
+        };
         CocoaSurface       &p   = _surfaces[pick];
         const CocoaSurface *src = _front >= 0 ? &_surfaces[_front] : nullptr;
         IOSurfaceLock(p.surface, 0, nullptr);
         if (src)
             IOSurfaceLock(src->surface, kIOSurfaceLockReadOnly, nullptr);
         if (p.staleAll) {
-            // Keep what fits of the old frame: undamaged pixels must survive.
-            const int cw = src ? std::min(w, src->width) : 0;
-            const int ch = src ? std::min(h, src->height) : 0;
-            for (int y = 0; y < h; ++y) {
-                uint32_t *row  = rowAt(p.surface, y);
-                const int keep = y < ch ? cw : 0;
-                if (keep)
-                    std::memcpy(row, rowAt(src->surface, y), size_t(keep) * 4);
-                std::fill(row + keep, row + w, kOpaqueBlack);
+            if (!coveredByOverwrite({0, 0, w, h})) {
+                // Keep what fits of the old frame: undamaged pixels must survive.
+                const int cw = src ? std::min(w, src->width) : 0;
+                const int ch = src ? std::min(h, src->height) : 0;
+                for (int y = 0; y < h; ++y) {
+                    uint32_t *row  = rowAt(p.surface, y);
+                    const int keep = y < ch ? cw : 0;
+                    if (keep)
+                        std::memcpy(row, rowAt(src->surface, y), size_t(keep) * 4);
+                    std::fill(row + keep, row + w, kOpaqueBlack);
+                }
             }
         } else if (src) {
             for (Rect r : p.stale) {
                 r = clipTo(r, w, h);
-                if (r.w > 0 && r.h > 0)
+                if (r.w > 0 && r.h > 0 && !coveredByOverwrite(r))
                     copyRect(p.surface, src->surface, r);
             }
         }
@@ -1467,17 +1860,26 @@ void CocoaWindow::endPaint(const std::vector<Rect> &damage) {
     _painting      = -1;
     IOSurfaceUnlock(_surfaces[done].surface, 0, nullptr);
 
-    // Other surfaces now lack whatever this frame painted.
+    // Other surfaces now lack whatever this frame painted. Coalesce stale
+    // rects before falling back to staleAll so small repeated repaints do not
+    // force full-frame copies after 32 frames.
     const bool whole = damage.empty();
     for (int i = 0; i < kMaxSurfaces; ++i) {
         CocoaSurface &o = _surfaces[i];
         if (i == done || !o.surface)
             continue;
-        if (whole || o.stale.size() + damage.size() > 32) {
+        if (whole) {
             o.staleAll = true;
             o.stale.clear();
         } else if (!o.staleAll) {
-            o.stale.insert(o.stale.end(), damage.begin(), damage.end());
+            for (const Rect &d : damage) {
+                addStaleRect(o.stale, clipTo(d, o.width, o.height));
+                if (o.stale.size() > 32) {
+                    o.staleAll = true;
+                    o.stale.clear();
+                    break;
+                }
+            }
         }
     }
     _front = done;

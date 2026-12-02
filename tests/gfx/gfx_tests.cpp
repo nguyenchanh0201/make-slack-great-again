@@ -356,6 +356,53 @@ void testRoundRect() {
         CHECK_PX(px(bg, 17, 2), 0xffff0000u);  // the top edge
         CHECK_PX(px(bg, 17, 23), 0xff0000ffu); // below it
     }
+    { // straight-middle fast path (fill and stroke, fractional and clipped): identical
+      // rows throughout the middle band, plus thin sub-pixel widths and round clip.
+        for (float r : {0.f, 4.f, 8.f}) {
+            Bitmap  fill(50, 60), stroke(50, 60);
+            Painter pf(fill.view(), 1), ps(stroke.view(), 1);
+            pf.fillRoundRect({4.3f, 5.2f, 38.4f, 46.6f}, r, kRed);
+            ps.strokeRoundRect({4.3f, 5.2f, 38.4f, 46.6f}, r, 1.5f, kRed);
+            const int mid0 = ceili(5.2f + r + 2), mid1 = floori(5.2f + 46.6f - r - 2);
+            for (int y = mid0 + 1; y < mid1; ++y) {
+                CHECK(
+                    std::memcmp(
+                        fill.pixels() + y * 50, fill.pixels() + mid0 * 50, 50 * sizeof(uint32_t)
+                    ) == 0
+                );
+                CHECK(
+                    std::memcmp(
+                        stroke.pixels() + y * 50, stroke.pixels() + mid0 * 50, 50 * sizeof(uint32_t)
+                    ) == 0
+                );
+            }
+            CHECK(alphaAt(stroke, 24, mid0) == 0);
+            CHECK(alphaAt(fill, 24, mid0) == 255);
+        }
+        // Thin sub-pixel vertical bar (fb < fa path) matches fillRect(r=0) and stays symmetric.
+        Bitmap  thin(12, 20), ref(12, 20);
+        Painter pt(thin.view(), 1), pr(ref.view(), 1);
+        pt.fillRoundRect({4.2f, 2.0f, 0.6f, 16.0f}, 0, kWhite);
+        pr.fillRoundRect({4.2f, 2.0f, 0.6f, 16.0f}, 0.2f, kWhite);
+        for (int y = 4; y < 16; ++y) {
+            CHECK_PX(px(thin, 4, y), px(thin, 4, 5));
+            CHECK_PX(px(ref, 4, y), px(ref, 4, 5));
+        }
+        CHECK(std::fabs(alphaSum(thin) - 0.6 * 16.0) < 0.2);
+        // Partial horizontal clip on both edges of a tall stroked rounded rect.
+        Bitmap  clipped(40, 40), unclipped(40, 40);
+        Painter pc(clipped.view(), 1), pu(unclipped.view(), 1);
+        pu.clipRoundRect({2, 2, 36, 36}, 6);
+        pu.strokeRoundRect({4.4f, 4.4f, 30.2f, 30.2f}, 5, 2.0f, kRed);
+        pc.clipRoundRect({2, 2, 36, 36}, 6);
+        for (int sx = 0; sx < 40; sx += 7) {
+            pc.save();
+            pc.clipRect({float(sx), 0, 7, 40});
+            pc.strokeRoundRect({4.4f, 4.4f, 30.2f, 30.2f}, 5, 2.0f, kRed);
+            pc.restore();
+        }
+        CHECK(std::memcmp(clipped.pixels(), unclipped.pixels(), 40 * 40 * 4) == 0);
+    }
 }
 
 Path square(float x0, float y0, float x1, float y1, bool cw) {

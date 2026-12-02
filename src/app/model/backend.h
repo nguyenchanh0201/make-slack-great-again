@@ -18,7 +18,9 @@ namespace model {
 
 class Backend {
 public:
-    using Done = std::function<void(bool ok, const std::string &error)>;
+    using Done     = std::function<void(bool ok, const std::string &error)>;
+    // Bytes so far and the whole size (0: unknown), on the UI thread.
+    using Progress = std::function<void(int64_t received, int64_t total)>;
 
     explicit Backend(Store &store) : _store(store) {}
     virtual ~Backend()                  = default;
@@ -66,6 +68,9 @@ public:
     virtual void leave(ConvRef conv);
     // The DM with `user` (opened or created); done gets kNoConv on failure.
     virtual void openDm(UserRef user, std::function<void(ConvRef)> done);
+    // A closed DM, group DM or app opened again, on the service too (Slack's
+    // conversations.open): member = true once it answers. Default: none.
+    virtual void reopen(ConvRef conv);
     virtual void setPinned(ConvRef conv, Ts ts, bool pinned);
     virtual void setSaved(ConvRef conv, Ts ts, bool saved);
     // Deletes a file from a message (own or as an admin).
@@ -82,12 +87,17 @@ public:
     // `toPath`, with the service's credentials; the write happens off the UI
     // thread. Local paths never come here: the
     // screens copy those themselves (screens/common/downloads.h). Default,
-    // for backends without remote files: fails at once.
-    virtual void downloadFile(const std::string &url, std::string toPath, Done done) {
-        (void)url, (void)toPath;
+    // for backends without remote files: fails at once. `progress`, when
+    // set, hears the transfer a few times a second.
+    virtual void
+    downloadFile(const std::string &url, std::string toPath, Done done, Progress progress = {}) {
+        (void)url, (void)toPath, (void)progress;
         if (done)
             done(false, "not supported");
     }
+    // Stops a downloadFile still under way to `toPath`: its done runs with
+    // "cancelled" (nothing is written). Unknown or finished: nothing.
+    virtual void cancelDownload(const std::string &toPath) { (void)toPath; }
     // "Remind me": a saved item with a due time (epoch secs); 0 removes it.
     virtual void setReminder(ConvRef conv, Ts ts, int64_t dueSecs);
 
@@ -399,7 +409,8 @@ public:
         Off,         // Native, or a service without one
         Connecting,  // being (re)established
         Active,      // up: the service counts us as connected
-        Idle,        // WhileUsing dropped it; any input brings it back
+        Idle,        // WhileUsing, no input for a while: dropped, or (held for live
+                     // events) no longer tickled; any input brings it back
         Unavailable, // the service refused it for these credentials
     };
     // People's names (Settings → Appearance → Names, in its order): as the
@@ -410,6 +421,9 @@ public:
     virtual void         setPresenceMode(PresenceMode mode) { (void)mode; }
     virtual void         setNamesMode(NamesMode mode) { (void)mode; }
     virtual PresenceLink presenceLink() const { return PresenceLink::Off; }
+    // Whether this workspace has a presence link at all (one that, held for
+    // live events, may keep you active even with presence Off or Idle).
+    virtual bool         holdsPresenceLink() const { return false; }
     // Real input in the app (a click, a key, a scroll; the shell throttles
     // it to one call per 20 s): the WhileUsing idle clock and the service's
     // own activity signal.
@@ -767,6 +781,11 @@ public:
         (void)conv, (void)root;
         return false;
     }
+    // Known read floor for a thread (0 when unknown).
+    virtual Ts threadReadFloor(ConvRef conv, Ts root) const {
+        (void)conv, (void)root;
+        return 0;
+    }
     // A user known only by id (a placeholder): looked up;
     // the Store fills the record in when it answers.
     virtual void resolveUser(UserRef u) { (void)u; }
@@ -777,9 +796,13 @@ public:
 
     // The account's own theme in the service (Capabilities::sidebarTheme):
     // Slack's redesign theme JSON and/or the
-    // legacy comma-separated sidebar colours ("" each when absent).
+    // legacy comma-separated sidebar colours ("" each when absent). The same
+    // prefs carry the account's emoji habits: its emoji, most used first
+    // (tone suffixes dropped), and its skin tone (2-6, 0 for none).
     struct SidebarTheme {
-        std::string iaTheme, legacyValues;
+        std::string              iaTheme, legacyValues;
+        std::vector<std::string> emojiUse;
+        int                      skinTone = 0;
     };
     virtual void loadSidebarTheme(std::function<void(SidebarTheme, std::string error)> done) {
         if (done)

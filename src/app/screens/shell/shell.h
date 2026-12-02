@@ -46,12 +46,12 @@ class ThreadsPage;
 class ConvTabs;
 class HuddleBanner;
 class Menus;
-class MessageSearch;
 class ProfileCards;
-class QuickSwitcher;
 class ThreadArea;
+class UnifiedSearch;
 class TypingIndicator;
 class UpdateBar;
+class DownloadsTray;
 class WorkspaceStack;
 
 class Shell {
@@ -103,7 +103,7 @@ public:
     // it runs, open or in the background. Its new messages notify (the title
     // says which workspace when it isn't the open one), its unread state
     // shows on its rail tile and counts toward the tray and launcher badge,
-    // and the quick switcher, the forward dialog and the workspace menu
+    // and the unified search, the forward dialog and the workspace menu
     // reach it. With none attached (the demo, tests) the open Store counts
     // alone.
     void attachWorkspace(const std::string &key, model::Store &store, model::Backend &backend);
@@ -161,18 +161,17 @@ public:
     void           purgeHistory(const std::string &key);
     model::ConvRef current() const { return _current; }
     bool           threadOpen() const;
-    void           showQuickSwitcher();
     // Back/forward through the conversations opened (NavBack/NavForward),
     // switching workspaces where an entry is another's; false when there is
     // nowhere to go.
     bool           navigateHistory(bool back);
     // CloseFrontmost: the top dialog, else Settings, else the window.
     void           closeFrontmost();
-    // SearchMessages and the header's search button: toggle the search
-    // overlay over the message area.
-    void           openSearch();
-    MessageSearch *messageSearch() const { return _search; }
-    QuickSwitcher *quickSwitcher() const { return _switcher; }
+    // The title strip's search bar, SearchMessages, QuickSwitch and the
+    // header's search button: the unified search panel, under the bar.
+    void           openUnifiedSearch();
+    UnifiedSearch *unifiedSearch() const { return _unified; }
+    ui::Clickable *searchBar() const { return _searchBar; }
     void           showCanvas(bool on); // the header's tabs
     void           lookUpCanvas(model::ConvRef conv);
     CanvasPage    &canvasPage() const { return *_canvas; }
@@ -322,8 +321,8 @@ private:
     void        addWorkspace(ui::PointF anchor);
     void        togglePin();  // "Pin window on top"
     void        syncChrome(); // the OS-drawn chrome follows the app theme
-    // macOS full screen: no title bar strip; the conversation header moves
-    // over the right pane, so the rail and the sidebar reach the top.
+    // macOS full screen: no title bar strip, so the rail, the sidebar and
+    // the conversation header reach the top.
     void        syncFullScreenChrome();
     float       titleBarHeight() const; // 0 while the strip is hidden
     void        updateTitleButtons();
@@ -373,9 +372,18 @@ private:
     model::NotifyLevel effectiveLevel(const model::Conversation &c) const;
 
     struct Notified;
+    bool messageNotifyEligible(
+        const model::Store &st, model::ConvRef conv, model::Ts root, model::Ts ts, bool mention
+    );
     // `n` with the first of `pics` there is, timed out and silent (the
     // chosen sound is played here), its click opening `where`.
-    void postNotification(plat::Notification n, std::vector<std::string> pics, Notified where);
+    void postNotification(
+        plat::Notification       n,
+        std::vector<std::string> pics,
+        Notified                 where,
+        bool                     recheckMessage = false,
+        bool                     mention        = false
+    );
 
     struct Running; // an attached workspace
     Running   *findRunning(const std::string &key);
@@ -479,9 +487,9 @@ private:
     Sidebar               *_sidebar  = nullptr;
     Composer              *_composer = nullptr;
     ui::View              *_titleBar = nullptr, *_rail = nullptr;
-    float                  _titleBarH  = 0;       // buildTitleBar
-    ui::Label             *_titleLabel = nullptr; // macOS: the workspace, without a header
-    WorkspaceStack        *_wsStack    = nullptr;
+    float                  _titleBarH = 0;       // buildTitleBar
+    ui::Clickable         *_searchBar = nullptr; // "Search <workspace>"
+    WorkspaceStack        *_wsStack   = nullptr;
     std::vector<Workspace> _workspaces;
     std::string            _activeKey;
     bool                   _haveWorkspaces = false; // setWorkspaces was called
@@ -498,12 +506,12 @@ private:
     ui::View                     *_welcome  = nullptr; // the shortcuts panel (no conversation open)
     ui::View                     *_splitter = nullptr;
     ThreadArea                   *_thread   = nullptr;
-    QuickSwitcher                *_switcher = nullptr;
-    MessageSearch                *_search   = nullptr;
+    UnifiedSearch                *_unified  = nullptr;
     std::unique_ptr<Menus>        _menus;
     std::unique_ptr<ProfileCards> _profiles;
 
     model::ConvRef              _current = model::kNoConv;
+    uint64_t                    _jumpGen = 0;
     NavHistory                  _nav;
     bool                        _navApplying = false, _navSwitching = false;
     // A back/forward jump into a workspace whose
@@ -568,7 +576,12 @@ private:
         std::vector<std::string> files;
     };
     std::vector<TeammateDraft> _teammateDrafts;
-    std::shared_ptr<int>       _agentAlive       = std::make_shared<int>(0);
+    std::shared_ptr<int>       _agentAlive        = std::make_shared<int>(0);
+    // The downloads tray, while model::downloads() lists something.
+    DownloadsTray             *_downloadsTray     = nullptr;
+    uint32_t                   _downloadsObserver = 0;
+    bool                       _downloadsPosted   = false;
+    void                       syncDownloads();
     // The error banner (5 s), and what the composer was last given
     // (applyComposerAccess hands changes on only).
     ui::Label                 *_errorBanner      = nullptr;
