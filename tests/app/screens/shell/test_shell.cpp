@@ -82,8 +82,8 @@ void pump(int n = 10) {
 // A whole shell over the test fixture, loaded synchronously.
 template <typename BackendType>
 struct ShellHarness {
-    Store             store;
-    BackendType       backend{store, app().platform()};
+    Store       store;
+    BackendType backend{store, app().platform()};
 #ifdef MSGA_HAVE_MESSAGES
     screens::ImageCache images{app().platform()};
     screens::Context    ctx{app(), store, backend, images, {}, {}, {}, {}, {}};
@@ -1021,6 +1021,47 @@ TEST("attention: the rail, tray and badge count unread DMs, mentions and chats")
     h.store.updateConversation(rel, [](model::Conversation &c) { c.member = true; });
     // Read state, not message age, controls the Dock's unread activity.
     CHECK(shell::workspaceAttention(h.store, NotifyLevel::All, now + 40 * 86400).unread);
+}
+
+TEST("attention: locally closed and deactivated DMs do not count until new activity") {
+    Harness                h;
+    const auto             now    = h.backend.nowSecs();
+    const ConvRef          mira   = h.conv("D0MIRA");
+    const std::string      miraId = h.store.conversation(mira).id;
+    const model::Ts        latest = h.store.conversation(mira).latest;
+    const shell::Attention base   = shell::workspaceAttention(h.store, NotifyLevel::All, now);
+    REQUIRE(h.store.conversation(mira).unread > 0);
+    REQUIRE(latest > 0);
+
+    // Closed at or after latest excludes the DM from important attention.
+    const shell::VisitStamps atExact{{miraId, model::tsSecs(latest)}};
+    const shell::VisitStamps after{{miraId, model::tsSecs(latest) + 60}};
+    const int                miraUnread = int(h.store.conversation(mira).unread);
+    CHECK(
+        shell::workspaceAttention(h.store, NotifyLevel::All, now, &atExact).important ==
+        base.important - miraUnread
+    );
+    CHECK(
+        shell::workspaceAttention(h.store, NotifyLevel::All, now, &after).important ==
+        base.important - miraUnread
+    );
+
+    // A genuinely newer message after closedAt counts again.
+    h.store.updateConversation(mira, [&](model::Conversation &c) {
+        c.latest = (model::tsSecs(latest) + 61) * 1'000'000;
+    });
+    CHECK(
+        shell::workspaceAttention(h.store, NotifyLevel::All, now, &after).important ==
+        base.important
+    );
+
+    // A deactivated DM peer (deadDm) is excluded even without a closed stamp.
+    const model::UserRef miraUser  = h.store.conversation(mira).dmUser;
+    h.store.user(miraUser).deleted = true;
+    CHECK(
+        shell::workspaceAttention(h.store, NotifyLevel::All, now).important ==
+        base.important - miraUnread
+    );
 }
 
 TEST("menus: a sidebar row's menu works from the keyboard") {
@@ -3148,6 +3189,50 @@ TEST("workspaces: each tile shows its own dot; the badge sums the unmuted ones")
     CHECK(app().platform().testHooks()->badgeCount() == 1);
 }
 
+TEST("workspaces: a locally closed unread DM does not badge open or background workspaces") {
+    TwoWorkspaces w;
+    for (Store *st : {&w.a, &w.b})
+        for (ConvRef c = 0; c < st->conversationCount(); ++c)
+            if (st->conversation(c).latest)
+                st->markRead(c, st->conversation(c).latest);
+    pump();
+    REQUIRE(until([&] {
+        return w.sh->workspaceDot(kKeyA) == 0 && w.sh->workspaceDot(kKeyB) == 0 &&
+               app().platform().testHooks()->badgeCount() == 0;
+    }));
+
+    const int64_t now = w.fb.nowSecs();
+    Conversation  polly;
+    polly.id         = "D0POLLYB";
+    polly.kind       = ConvKind::Dm;
+    polly.dmUser     = w.b.findUser("U0DEPLOY");
+    polly.latest     = (now - 3600) * 1'000'000;
+    polly.lastRead   = polly.latest - 400'000;
+    polly.unread     = 1;
+    polly.mentions   = 1;
+    const ConvRef dm = w.b.addConversation(std::move(polly));
+    REQUIRE(until([&] {
+        return w.sh->workspaceDot(kKeyB) == 2 && app().platform().testHooks()->badgeCount() == 1;
+    }));
+
+    // Locally closed (e.g. closedAt loaded or closed before roster refresh): clears dot & badge.
+    const int64_t closedAt = now;
+    w.sh->sidebar().setClosed({{"D0POLLYB", closedAt}});
+    REQUIRE(until([&] {
+        return w.sh->workspaceDot(kKeyB) == 0 && app().platform().testHooks()->badgeCount() == 0;
+    }));
+
+    // A genuinely newer message in the background workspace restores dot & badge.
+    w.b.updateConversation(dm, [&](Conversation &c) {
+        c.latest   = (closedAt + 60) * 1'000'000;
+        c.unread   = 1;
+        c.mentions = 1;
+    });
+    REQUIRE(until([&] {
+        return w.sh->workspaceDot(kKeyB) == 2 && app().platform().testHooks()->badgeCount() == 1;
+    }));
+}
+
 TEST("workspaces: switching shows the other Store; each keeps its chat and drafts") {
     TwoWorkspaces w;
     const ConvRef design = w.a.findConversation("C0DESIGN");
@@ -3453,7 +3538,10 @@ TEST("thread panel: at full width, whatever needs the messages brings them back"
     CHECK(messages->visible());
 }
 
-TEST("jumpToMessage: thread reply with thread == 0 resolves thread via loadMessage and clears overlays") {
+TEST(
+    "jumpToMessage: thread reply with thread == 0 resolves thread via loadMessage and clears "
+    "overlays"
+) {
     Harness       h;
     const ConvRef design = h.conv("C0DESIGN");
     const Ts      root   = h.backend.findTs(design, "Proposal B");
@@ -4127,10 +4215,12 @@ TEST("notifications: the titles and gates — level, mutes, replies to unloaded 
 }
 
 #ifdef __APPLE__
-TEST("notifications: native bubbles carry workspace, conversation grouping and one selected sound") {
-    TwoWorkspaces w;
+TEST(
+    "notifications: native bubbles carry workspace, conversation grouping and one selected sound"
+) {
+    TwoWorkspaces                      w;
     plat::TestHooks::NotificationProbe n;
-    uint64_t last = lastNotification(nullptr);
+    uint64_t                           last = lastNotification(nullptr);
     w.post(w.a, "D0MIRA", "first");
     REQUIRE(until([&] { return lastNotification(&n) > last; }));
     CHECK_STR(n.subtitle, "Lumen Studio");
@@ -4139,14 +4229,14 @@ TEST("notifications: native bubbles carry workspace, conversation grouping and o
     CHECK(!n.silent);
     CHECK_STR(n.soundName, "msga-notify.wav");
 
-    last = lastNotification(nullptr);
+    last               = lastNotification(nullptr);
     w.settings.soundId = "system:Glass";
     w.post(w.a, "D0MIRA", "second");
     REQUIRE(until([&] { return lastNotification(&n) > last; }));
     CHECK_STR(n.threadId, group);
     CHECK_STR(n.soundName, "Glass");
 
-    last = lastNotification(nullptr);
+    last                   = lastNotification(nullptr);
     w.settings.notifySound = false;
     w.post(w.b, "D0MIRA", "quiet in the other workspace");
     REQUIRE(until([&] { return lastNotification(&n) > last; }));
@@ -4157,15 +4247,15 @@ TEST("notifications: native bubbles carry workspace, conversation grouping and o
 
 TEST("notifications: sound changes while an avatar decodes apply before delivery") {
     TwoWorkspaces w;
-    auto &avatar = w.a.user(w.a.findUser("U0MIRA")).avatar;
-    const size_t slash = avatar.rfind('/');
+    auto         &avatar = w.a.user(w.a.findUser("U0MIRA")).avatar;
+    const size_t  slash  = avatar.rfind('/');
     REQUIRE(slash != std::string::npos);
     avatar.insert(slash + 1, "./"); // an uncached key for the same real picture
     const uint64_t before = app().platform().testHooks()->maxNotificationId();
     w.post(w.a, "D0MIRA", "wait for the avatar");
     REQUIRE(app().platform().testHooks()->maxNotificationId() == before);
     w.settings.notifySound = false;
-    w.settings.soundId = "system:Glass";
+    w.settings.soundId     = "system:Glass";
     plat::TestHooks::NotificationProbe n;
     REQUIRE(until([&] { return lastNotification(&n) > before; }));
     CHECK(n.silent);
@@ -4515,9 +4605,12 @@ TEST("notifications: a delayed already-read DM stays silent") {
     CHECK(lastNotification(nullptr) == beforeAvatar);
 }
 
-TEST("notifications: workspace switch permits unread banner; detach during avatar wait cancels safely") {
+TEST(
+    "notifications: workspace switch permits unread banner; detach during avatar wait cancels "
+    "safely"
+) {
     TwoWorkspaces w;
-    Store        &a     = w.a;
+    Store        &a      = w.a;
     auto         &avatar = a.user(a.findUser("U0MIRA")).avatar;
     const size_t  slash  = avatar.rfind('/');
     REQUIRE(slash != std::string::npos);
@@ -4577,14 +4670,17 @@ TEST("notifications: main DM cursor does not suppress thread replies; known thre
     CHECK(lastNotification(nullptr) == beforeFloor);
 }
 
-TEST("emoji: picking from popup does not click through to views behind; deleting shortcode removes whole token") {
+TEST(
+    "emoji: picking from popup does not click through to views behind; deleting shortcode removes "
+    "whole token"
+) {
     Harness h;
     // 1. A popup closing on PointerDown must swallow PointerUp so a view behind
     // it (e.g. an image attachment) does not receive the release click.
     struct BehindView final : ui::View {
-        int ups = 0;
+        int       ups = 0;
         ui::SizeF measureContent(float, float) override { return {400, 400}; }
-        bool onEvent(ui::Event &e) override {
+        bool      onEvent(ui::Event &e) override {
             if (e.type == ui::EventType::PointerUp) {
                 ++ups;
                 return true;
@@ -4593,9 +4689,9 @@ TEST("emoji: picking from popup does not click through to views behind; deleting
         }
     };
     struct CloseOnPressPopup final : ui::Popup {
-        bool picked = false;
+        bool      picked = false;
         ui::SizeF measureContent(float, float) override { return {200, 200}; }
-        bool onEvent(ui::Event &e) override {
+        bool      onEvent(ui::Event &e) override {
             if (e.type == ui::EventType::PointerDown) {
                 picked = true;
                 close();
@@ -4633,7 +4729,10 @@ TEST("emoji: picking from popup does not click through to views behind; deleting
     CHECK_STR(edit.text(), "hi ");
 }
 
-TEST("dm zero ui: visible DM badge, workspace attention, no banner replay, and independent thread floor") {
+TEST(
+    "dm zero ui: visible DM badge, workspace attention, no banner replay, and independent thread "
+    "floor"
+) {
     TwoWorkspaces  w;
     const uint64_t beforeNotify = lastNotification(nullptr);
     const ConvRef  dm           = w.a.findConversation("D0MIRA");
@@ -4654,7 +4753,8 @@ TEST("dm zero ui: visible DM badge, workspace attention, no banner replay, and i
     CHECK(attWithDm >= 1);
     CHECK(w.sh->sidebar().rowState(dm).badge >= 1);
 
-    // Remote read at 200 clears DM badge and workspace attention without replaying a desktop banner.
+    // Remote read at 200 clears DM badge and workspace attention without replaying a desktop
+    // banner.
     w.a.updateConversation(dm, [&](Conversation &c) {
         c.lastRead = ts200;
         c.unread   = 0;

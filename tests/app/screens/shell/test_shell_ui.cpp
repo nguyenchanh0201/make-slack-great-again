@@ -348,7 +348,9 @@ TEST("sidebar: a closed DM that opens again comes back at the top of its section
     REQUIRE(h.sidebar().closeRow(last));
     pump();
     CHECK_FALSE(h.sidebar().rowState(last).exists);
-    h.store.updateConversation(last, [](Conversation &c) { c.member = true; }); // conversations.open
+    h.store.updateConversation(last, [](Conversation &c) {
+        c.member = true;
+    });                       // conversations.open
     h.sidebar().select(last); // and opened
     pump();
     CHECK(firstDm() == last);
@@ -427,6 +429,86 @@ TEST("sidebar: a DM closed here stays closed until a newer message, across resta
     pump();
     CHECK(h.sidebar().rowState(dm).exists);
     CHECK_FALSE(h.sidebar().closed().count(id));
+}
+
+TEST(
+    "sidebar: a closed unread DM stays hidden and unbadged after roster reload until new activity "
+    "or reopen"
+) {
+    Harness   h;
+    const int baseAtt = h.sidebar().attentionCount();
+    REQUIRE(until([&] { return app().platform().testHooks()->badgeCount() == baseAtt; }));
+
+    const int64_t now = h.backend.nowSecs();
+    Conversation  c;
+    c.id                = "D0POLLY";
+    c.kind              = ConvKind::Dm;
+    c.dmUser            = h.store.findUser("U0DEPLOY");
+    c.latest            = (now - 3600) * 1'000'000;
+    c.lastRead          = c.latest - 400'000;
+    c.unread            = 1;
+    c.mentions          = 1;
+    const ConvRef polly = h.store.addConversation(std::move(c));
+    pump();
+    REQUIRE(h.sidebar().rowState(polly).exists);
+    CHECK(h.sidebar().rowState(polly).badge == 1);
+    CHECK(h.sidebar().attentionCount() == baseAtt + 1);
+    REQUIRE(until([&] { return app().platform().testHooks()->badgeCount() == baseAtt + 1; }));
+
+    // Closing the unread DM hides it and drops the Dock badge.
+    REQUIRE(h.sidebar().closeRow(polly));
+    pump();
+    CHECK_FALSE(h.sidebar().rowState(polly).exists);
+    CHECK(h.sidebar().closed().count("D0POLLY"));
+    CHECK(h.sidebar().attentionCount() == baseAtt);
+    REQUIRE(until([&] { return app().platform().testHooks()->badgeCount() == baseAtt; }));
+
+    // Simulate Slack users.conversations roster reload flipping member=true with unread=1 intact.
+    h.store.updateConversation(polly, [](Conversation &cv) { cv.member = true; });
+    for (int i = 0; i < 20; ++i)
+        app().pump(5);
+    CHECK_FALSE(h.sidebar().rowState(polly).exists);
+    CHECK(h.sidebar().attentionCount() == baseAtt);
+    CHECK(app().platform().testHooks()->badgeCount() == baseAtt);
+    CHECK_FALSE(h.sidebar().reopened().count("D0POLLY"));
+
+    // Across restart: without closedAt it badges; restoring closedAt hides the ghost badge again.
+    const shell::Sidebar::VisitStamps saved = h.sidebar().closed();
+    h.sidebar().setClosed({});
+    REQUIRE(until([&] { return app().platform().testHooks()->badgeCount() == baseAtt + 1; }));
+    h.sidebar().setClosed(saved);
+    REQUIRE(until([&] { return app().platform().testHooks()->badgeCount() == baseAtt; }));
+    CHECK_FALSE(h.sidebar().rowState(polly).exists);
+
+    // Reopen via Quick Switcher (Shell::open) even after roster-reload already set member=true.
+    h.sh->open(polly);
+    pump();
+    CHECK(h.sidebar().rowState(polly).exists);
+    CHECK_FALSE(h.sidebar().closed().count("D0POLLY"));
+    CHECK(h.sidebar().reopened().count("D0POLLY"));
+
+    // Close again (from another channel), roster-reload, then a genuinely newer message arrives.
+    h.sh->open(h.conv("C0DESIGN"));
+    pump();
+    REQUIRE(h.sidebar().closeRow(polly));
+    pump();
+    h.store.updateConversation(polly, [](Conversation &cv) { cv.member = true; });
+    for (int i = 0; i < 20; ++i)
+        app().pump(5);
+    CHECK_FALSE(h.sidebar().rowState(polly).exists);
+    CHECK(h.sidebar().attentionCount() == baseAtt);
+    CHECK(app().platform().testHooks()->badgeCount() == baseAtt);
+
+    h.store.updateConversation(polly, [&](Conversation &cv) {
+        cv.latest = (now + 60) * 1'000'000;
+        cv.unread = 1;
+    });
+    pump();
+    CHECK(h.sidebar().rowState(polly).exists);
+    CHECK(h.sidebar().rowState(polly).badge == 1);
+    CHECK_FALSE(h.sidebar().closed().count("D0POLLY"));
+    CHECK(h.sidebar().attentionCount() == baseAtt + 1);
+    REQUIRE(until([&] { return app().platform().testHooks()->badgeCount() == baseAtt + 1; }));
 }
 
 TEST("sidebar: a closed DM or app opened from elsewhere is listed again, and stays") {

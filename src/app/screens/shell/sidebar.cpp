@@ -245,6 +245,13 @@ bool looksLikeUserId(std::string_view s) {
     return true;
 }
 
+bool closedLocally(const model::Conversation &c, const VisitStamps *closed) {
+    if (!closed || !c.isDirect() || c.id.empty())
+        return false;
+    const auto it = closed->find(c.id);
+    return it != closed->end() && tsSecs(c.latest) <= it->second;
+}
+
 } // namespace
 
 bool deadDm(const model::Store &store, const model::Conversation &c) {
@@ -849,7 +856,8 @@ Sidebar::Sidebar(screens::Context &ctx, Avatars &avatars) : _ctx(ctx), _avatars(
             // A closed DM or app opened again (its next message, or opened):
             // to the top of its section.
             if (ch.conv < _wasMember.size()) {
-                if (!_wasMember[ch.conv] && cv.member && cv.isDirect() && !cv.id.empty()) {
+                if (!_wasMember[ch.conv] && cv.member && cv.isDirect() && !cv.id.empty() &&
+                    !closedLocally(cv, &_closed)) {
                     _reopened[cv.id] = _ctx.backend.nowSecs();
                     if (onVisitedChanged)
                         onVisitedChanged();
@@ -861,12 +869,14 @@ Sidebar::Sidebar(screens::Context &ctx, Avatars &avatars) : _ctx(ctx), _avatars(
                     _closed[cv.id] = _ctx.backend.nowSecs();
                     if (onVisitedChanged)
                         onVisitedChanged();
+                    if (onClosedChanged)
+                        onClosedChanged();
                 }
                 _wasMember[ch.conv] = cv.member;
             }
             // Under unreads-only a row comes or goes when its bold state
             // flips (the selected row and Starred stay regardless).
-            const bool  filterFlip =
+            const bool filterFlip =
                 _filters.unreadsOnly && ch.conv != _selected && !cv.starred &&
                 !(r && r->section->kind == 5) &&
                 (r ? r->unread != paintsUnread(cv) : cv.member && paintsUnread(cv));
@@ -949,6 +959,8 @@ model::Ts Sidebar::reopenedAt(ConvRef c) const {
 void Sidebar::setClosed(VisitStamps stamps) {
     _closed = std::move(stamps);
     rebuild();
+    if (onClosedChanged)
+        onClosedChanged();
 }
 
 void Sidebar::clearVisited() {
@@ -1042,7 +1054,8 @@ void Sidebar::rebuild() {
     bool          seeded = false;
     for (ConvRef c = 0; c < store.conversationCount(); ++c) {
         const auto &cv = store.conversation(c);
-        if (!cv.member || cv.unread <= 0 || cv.id.empty())
+        if (!cv.member || cv.unread <= 0 || cv.id.empty() || deadDm(store, cv) ||
+            closedLocally(cv, &_closed))
             continue;
         int64_t &at = _visited[cv.id];
         if (at < cutoff) {
@@ -1103,8 +1116,12 @@ void Sidebar::rebuild() {
         else
             hiddenCh.push_back(c);
     }
-    if (closedChanged && onVisitedChanged)
-        onVisitedChanged();
+    if (closedChanged) {
+        if (onVisitedChanged)
+            onVisitedChanged();
+        if (onClosedChanged)
+            onClosedChanged();
+    }
     _wasMember.resize(store.conversationCount());
     for (ConvRef c = 0; c < store.conversationCount(); ++c)
         _wasMember[c] = store.conversation(c).member;
@@ -1757,11 +1774,17 @@ void Sidebar::select(ConvRef conv) {
         refreshTeammates();
     }
     if (conv < _ctx.store().conversationCount()) { // a visit keeps it relevant for the whole window
-        if (const std::string &id = _ctx.store().conversation(conv).id; !id.empty()) {
-            _visited[id] = _ctx.backend.nowSecs();
-            _closed.erase(id); // opened again
+        const auto &cv = _ctx.store().conversation(conv);
+        if (!cv.id.empty()) {
+            const int64_t now       = _ctx.backend.nowSecs();
+            const bool    wasClosed = _closed.erase(cv.id) > 0;
+            _visited[cv.id]         = now;
+            if (wasClosed && cv.isDirect())
+                _reopened[cv.id] = now; // opened again: lead even if roster already listed it open
             if (onVisitedChanged)
                 onVisitedChanged();
+            if (wasClosed && onClosedChanged)
+                onClosedChanged();
         }
     }
     refresh(old);
@@ -1858,15 +1881,17 @@ bool Sidebar::closeRow(ConvRef conv) {
 }
 
 int Sidebar::attentionCount() const {
-    return workspaceAttention(_ctx.store(), _filters.defaultLevel, _ctx.backend.nowSecs())
+    return workspaceAttention(_ctx.store(), _filters.defaultLevel, _ctx.backend.nowSecs(), &_closed)
         .important;
 }
 
-Attention workspaceAttention(const model::Store &st, model::NotifyLevel fallback, int64_t nowSecs) {
+Attention workspaceAttention(
+    const model::Store &st, model::NotifyLevel fallback, int64_t nowSecs, const VisitStamps *closed
+) {
     Attention a;
     for (ConvRef c = 0; c < st.conversationCount(); ++c) {
         const auto &cv = st.conversation(c);
-        if (!cv.member)
+        if (!cv.member || deadDm(st, cv) || closedLocally(cv, closed))
             continue; // unread activity persists until read, even when banners would be too old
         const model::NotifyLevel level = cv.effectiveNotify(fallback);
         if (level == model::NotifyLevel::Nothing)

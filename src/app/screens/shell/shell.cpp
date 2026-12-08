@@ -922,6 +922,11 @@ Shell::Shell(
             saveSettingsSoon();
         });
     };
+    _sidebar->onClosedChanged = [this] {
+        for (const auto &r : _running)
+            r->dirty = true;
+        attentionSoon();
+    };
     loadSorts();
     _sidebar->onSortsChanged = [this] {
         storeSorts();
@@ -1891,7 +1896,7 @@ void Shell::showSampleNotification(
     notificationImage({workspaceIconPath()}, [this, n = std::move(n)](plat::Image img) mutable {
         n.image = std::move(img);
 #ifdef __APPLE__
-        n.silent = !_settings.notifySound;
+        n.silent    = !_settings.notifySound;
         n.soundName = sounds::notificationSound(_settings.soundId);
 #endif
         sampleNotificationReady(n);
@@ -2947,18 +2952,19 @@ void Shell::updateAttention() {
         _ctx.app.cancelTimer(_attentionTimer);
         _attentionTimer = 0;
     }
-    const model::Store      &open     = _ctx.store();
-    const model::NotifyLevel fallback = defaultLevel();
-    int                      n        = 0;
-    bool                     unread   = false;
-    bool                     attached = false;
+    const model::Store         &open     = _ctx.store();
+    const model::NotifyLevel    fallback = defaultLevel();
+    const Sidebar::VisitStamps &closed   = _sidebar->closed();
+    int                         n        = 0;
+    bool                        unread   = false;
+    bool                        attached = false;
     for (const auto &r : _running) {
         if (r->store == &open) {
             attached = true;
             r->dirty = true; // the open one is recounted on every call, as before
         }
         if (r->dirty) {
-            r->att   = workspaceAttention(*r->store, fallback, r->backend->nowSecs());
+            r->att   = workspaceAttention(*r->store, fallback, r->backend->nowSecs(), &closed);
             r->dirty = false;
         }
         if (RailTile *t = _wsStack->find(r->key))
@@ -2969,7 +2975,7 @@ void Shell::updateAttention() {
         }
     }
     if (!attached && _signedIn) { // the demo, tests: the open Store alone
-        const Attention a = workspaceAttention(open, fallback, _ctx.backend.nowSecs());
+        const Attention a = workspaceAttention(open, fallback, _ctx.backend.nowSecs(), &closed);
         if (RailTile *t = _wsStack->find(_activeKey))
             t->setDot(a.dot());
         if (!open.workspaceMuted) {
@@ -2977,7 +2983,7 @@ void Shell::updateAttention() {
             unread = unread || a.unread;
         }
     }
-    unread = unread || n > 0;
+    unread         = unread || n > 0;
     const int tray = n > 0 ? 2 : unread ? 1 : 0;
     if (n != _lastBadge || tray != _lastTray)
         _ctx.app.platform().setBadgeCount(n, unread);
