@@ -26,7 +26,7 @@ void Backend::openDm(UserRef, std::function<void(ConvRef)> done) {
 
 void Backend::setPinned(ConvRef, Ts, bool) {}
 void Backend::setSaved(ConvRef, Ts, bool) {}
-void Backend::deleteFile(ConvRef, Ts, const std::string &) {}
+void Backend::deleteFile(ConvRef, Ts, std::string) {}
 void Backend::setReminder(ConvRef, Ts, int64_t) {}
 void Backend::userTyping(ConvRef, Ts) {}
 

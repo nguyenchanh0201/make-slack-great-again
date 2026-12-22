@@ -4175,6 +4175,32 @@ TEST("blocks: the canvas section diff writes only what changed") {
     );
 }
 
+TEST("blocks: a message left empty by deleting its files says so, one with text doesn't") {
+    Env                         e(false);
+    const int64_t               t0 = base::nowSecs() - 3600;
+    std::vector<model::Message> ms;
+    for (const char *text : {"", "still here"}) {
+        ms.push_back(msg(0, t0 + int64_t(ms.size()), text));
+        ms.back().extras().files.resize(1);
+        ms.back().extras().files[0].id = "F1";
+    }
+    const ConvRef c = addConv(e.store, std::move(ms));
+    e.list->showConversation(c);
+    pump(8);
+    const Ts   empty = t0 * 1000000, worded = empty + 1000000;
+    const auto says = [&](Ts ts) {
+        ui::View *r = e.row(ts);
+        return r && findNamed(r, "This file was deleted");
+    };
+    REQUIRE(e.row(empty) && e.row(worded));
+    CHECK(!says(empty));
+    e.backend.deleteFile(c, empty, "F1");
+    e.backend.deleteFile(c, worded, "F1");
+    pump(8);
+    CHECK(says(empty));
+    CHECK(!says(worded));
+}
+
 TEST("blocks: a huddle row says who, how many and how long in one sentence") {
     model::Store st;
     model::User  u;

@@ -124,7 +124,7 @@ public:
     void loadChannelDirectory() override;
     void setPinned(model::ConvRef conv, model::Ts ts, bool pinned) override;
     void setSaved(model::ConvRef conv, model::Ts ts, bool saved) override;
-    void deleteFile(model::ConvRef conv, model::Ts ts, const std::string &fileId) override;
+    void deleteFile(model::ConvRef conv, model::Ts ts, std::string fileId) override;
     void deleteAttachment(model::ConvRef conv, model::Ts ts, int attachmentId, Done done) override;
     void cancelDownload(const std::string &toPath) override;
     void downloadFile(

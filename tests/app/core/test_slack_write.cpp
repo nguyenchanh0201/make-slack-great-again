@@ -322,6 +322,57 @@ TEST("slack write: edit, delete and react update the Store and send the right pa
     CHECK(Log().get("chat.delete", 1)["form"]["ts"].str() == model::formatTs(e.old));
 }
 
+TEST("slack write: a deleted file goes at once and is remembered; refused, it comes back") {
+    if (!haveServer())
+        return;
+    Env e;
+    e.store.updateMessage(e.general, e.old, [](model::Message &m) {
+        m.text.clear();
+        m.extras().files.resize(1);
+        m.extras().files[0].id = "F1";
+    });
+    const auto now = [&]() -> const model::Message & {
+        return *e.store.findMessage(e.general, e.old);
+    };
+    std::string banner;
+    e.be->onError = [&](const std::string &m) { banner = m; };
+    script("files.delete", R"([{"ok":false,"error":"cant_delete_file"},
+                               {"ok":false,"error":"file_deleted"}])");
+    e.be->deleteFile(e.general, e.old, "F1");
+    CHECK(now().files().empty() && now().extra->filesDeleted);
+    REQUIRE(pumpUntil([&] { return now().files().size() == 1; }));
+    CHECK(!now().extra->filesDeleted);
+    CHECK_STR(banner, "Couldn't delete the file: cant_delete_file");
+    // Already deleted (elsewhere, or by a request whose answer was lost): done.
+    banner.clear();
+    e.be->deleteFile(e.general, e.old, "F1");
+    REQUIRE(pumpUntil([&] { return Log().count("files.delete") == 2; }));
+    pumpFor(100);
+    CHECK(now().files().empty() && now().extra->filesDeleted);
+    CHECK_STR(banner, "");
+    e.be->onError = nullptr;
+}
+
+TEST("slack write: deleting a file by the message's own id asks Slack for that file") {
+    if (!haveServer())
+        return;
+    Env e;
+    e.store.updateMessage(e.general, e.old, [](model::Message &m) {
+        m.extras().files.resize(2);
+        m.extras().files[0].id = "F1";
+        m.extras().files[1].id = "F2";
+    });
+    // As the menu does: the id is the one inside the message being changed.
+    for (int i = 0; i < 2; ++i) {
+        const model::Message *m = e.store.findMessage(e.general, e.old);
+        e.be->deleteFile(e.general, e.old, m->files()[0].id);
+        REQUIRE(pumpUntil([&] { return Log().count("files.delete") == i + 1; }));
+    }
+    const Log log;
+    CHECK_STR(log.get("files.delete", 0)["form"]["file"].str(), "F1");
+    CHECK_STR(log.get("files.delete", 1)["form"]["file"].str(), "F2");
+}
+
 TEST("slack write: reactions, stars and marks outlast lost connections, 429s and gateway pages") {
     if (!haveServer())
         return;

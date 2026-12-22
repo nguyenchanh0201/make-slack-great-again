@@ -206,6 +206,7 @@ struct MessageExtras {
     std::vector<Block>      blocks; // drawn instead of `text` when present (see Block)
     std::string             botId;  // Slack: the posting app's bot id (a button press names it)
     Huddle                  huddle; // subtype "huddle_thread": its room's summary
+    bool filesDeleted = false;      // some file was deleted; said when nothing else is left to show
 
     // Out of line (store.cpp): the implicit ones would inline a dozen string
     // and vector destructors into every function that drops a message.
