@@ -1336,6 +1336,10 @@ msgid "Saved for later"
 msgstr "後で見るために保存済み"
 
 #: src/app/screens/messages/rows.cpp
+msgid "This file was deleted"
+msgstr "このファイルは削除されました"
+
+#: src/app/screens/messages/rows.cpp
 msgid "Open %1"
 msgstr "%1 を開く"
 
@@ -4099,6 +4103,10 @@ msgstr "リマインダーを削除できませんでした: %1"
 #: src/app/slack/slack_actions.cpp
 msgid "Couldn't remove the saved message: %1"
 msgstr "保存済みメッセージを削除できませんでした: %1"
+
+#: src/app/slack/slack_actions.cpp
+msgid "Couldn't delete the file: %1"
+msgstr "ファイルを削除できませんでした: %1"
 
 #: src/app/slack/slack_actions.cpp
 msgid "Couldn't schedule message: %1"

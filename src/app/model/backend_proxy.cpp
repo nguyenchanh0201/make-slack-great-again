@@ -70,8 +70,8 @@ void BackendProxy::setPinned(ConvRef c, Ts ts, bool on) {
 void BackendProxy::setSaved(ConvRef c, Ts ts, bool on) {
     _t->setSaved(c, ts, on);
 }
-void BackendProxy::deleteFile(ConvRef c, Ts ts, const std::string &fileId) {
-    _t->deleteFile(c, ts, fileId);
+void BackendProxy::deleteFile(ConvRef c, Ts ts, std::string fileId) {
+    _t->deleteFile(c, ts, std::move(fileId));
 }
 
 void BackendProxy::deleteAttachment(ConvRef c, Ts ts, int attachmentId, Done d) {

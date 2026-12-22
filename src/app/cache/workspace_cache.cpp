@@ -361,6 +361,7 @@ void fields(IO &io, model::Message &m) {
         io.num(x.huddle.startSec);
         io.num(x.huddle.endSec);
         io.flags({&x.huddle.ended});
+        io.flags({&x.filesDeleted});
         io.close();
     }
 }

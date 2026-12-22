@@ -347,6 +347,27 @@ TEST("slack json: audio files — the transcode, the original, Slack's transcrip
     CHECK(m.files()[1].transcript.empty() && m.files()[1].transcriptVtt.empty());
 }
 
+TEST("slack json: deleted files are dropped, files without details are kept") {
+    model::Store   store;
+    json::Document doc;
+    REQUIRE(doc.parse(R"({"ts": "1.0", "user": "U1", "text": "", "files": [
+      {"id": "F1", "mode": "tombstone"},
+      {"id": "F2", "name": "a.txt", "mode": "hosted", "mimetype": "text/plain"},
+      {"id": "F3", "mode": "file_access", "file_access": "check_file_info"}],
+      "attachments": [{"id": 1, "is_msg_unfurl": true, "text": "quoted",
+        "files": [{"id": "F4", "mode": "tombstone"}, {"id": "F5", "name": "b.txt"}]}]})"));
+    const model::Message m = slack::mapjson::toMessage(doc.root(), store);
+    REQUIRE(m.files().size() == 2);
+    CHECK_STR(m.files()[0].id, "F2");
+    CHECK_STR(m.files()[1].id, "F3");
+    CHECK(m.extra->filesDeleted);
+    REQUIRE(m.attachments().size() == 1 && m.attachments()[0].files.size() == 1);
+    CHECK_STR(m.attachments()[0].files[0].id, "F5");
+    json::Document plain;
+    REQUIRE(plain.parse(R"({"ts": "1.0", "user": "U1", "files": [{"id": "F2", "name": "a"}]})"));
+    CHECK(!slack::mapjson::toMessage(plain.root(), store).extra->filesDeleted);
+}
+
 TEST("slack json: Slackbot and the Slack notifier are apps despite is_bot=false") {
     for (const char *id : {"USLACK", "USLACKBOT"}) {
         json::Document doc;

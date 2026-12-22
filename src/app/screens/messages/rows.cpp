@@ -1377,6 +1377,10 @@ void MessageRow::buildContent(ui::View *col, const model::Message &m, bool root)
         body->add<ui::Label>(huddleSummaryText(ctx.store, x->huddle), Font::Body, C::TextMuted);
     } else if (x && !x->blocks.empty()) {
         buildBlocks(body, x->blocks.data(), x->blocks.size(), m.ts, -1, m.edited, labels);
+    } else if (
+        x && x->filesDeleted && m.text.empty() && x->files.empty() && x->attachments.empty()
+    ) {
+        body->add<ui::Label>(tr("This file was deleted"), Font::Body, C::TextMuted);
     } else {
         RichOptions o;
         o.edited = m.edited;

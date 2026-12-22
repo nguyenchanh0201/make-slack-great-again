@@ -64,7 +64,7 @@ public:
     void setPinned(model::ConvRef conv, model::Ts ts, bool pinned) override;
     void setSaved(model::ConvRef conv, model::Ts ts, bool saved) override;
     void setReminder(model::ConvRef conv, model::Ts ts, int64_t dueSecs) override;
-    void deleteFile(model::ConvRef conv, model::Ts ts, const std::string &fileId) override;
+    void      deleteFile(model::ConvRef conv, model::Ts ts, std::string fileId) override;
     void userTyping(model::ConvRef conv, model::Ts threadTs) override;
     void search(std::string query, std::function<void(std::vector<SearchHit>)> done) override;
     // The demo feed: the threads I started or replied in, the last three
