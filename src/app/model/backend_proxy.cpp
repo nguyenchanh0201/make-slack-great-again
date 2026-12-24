@@ -131,6 +131,22 @@ void BackendProxy::setWindowVisible(bool visible) {
 void BackendProxy::setStatus(std::string emoji, std::string text, int64_t expiry, Done d) {
     _t->setStatus(std::move(emoji), std::move(text), expiry, std::move(d));
 }
+std::vector<Backend::StatusPreset> BackendProxy::statusPresets() const {
+    return _t->statusPresets();
+}
+void BackendProxy::setDnd(int minutes, Done d) {
+    _t->setDnd(minutes, std::move(d));
+}
+void BackendProxy::setStatusAndPause(
+    std::string emoji, std::string text, int64_t expiry, bool pause, Done d, Done pauseDone
+) {
+    _t->setStatusAndPause(
+        std::move(emoji), std::move(text), expiry, pause, std::move(d), std::move(pauseDone)
+    );
+}
+void BackendProxy::snooze(int minutes, Done d) {
+    _t->snooze(minutes, std::move(d));
+}
 void BackendProxy::loadMyProfile(std::function<void(MyProfile)> done) {
     _t->loadMyProfile(std::move(done));
 }

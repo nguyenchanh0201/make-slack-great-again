@@ -1282,6 +1282,32 @@ void MessageRow::buildHeader(ui::View *col, const model::Message &m, bool tight)
     }
     nameL->setContent(styled(name, Font::BodyBold, C::Text, link), std::move(targets), {});
     nameL->setMaxLines(1);
+    if (m.user != model::kNoUser && !bot) {
+        const model::User &u       = st.user(m.user);
+        const int64_t      nowSecs = base::nowSecs();
+        if (u.hasActiveStatus(nowSecs) && !u.statusEmoji.empty()) {
+            const Store::EmojiGlyph g = st.emojiFor(u.statusEmoji);
+            std::string             tip =
+                u.statusText.empty() ? ":" + u.statusEmoji + ":" : u.statusText;
+            if (!g.unicode.empty() || !g.image.empty()) {
+                auto *wrap = hdr->add<ui::Clickable>();
+                wrap->setLook({C::None, C::None, C::None, C::None, 0});
+                wrap->setCursor(plat::Cursor::Arrow);
+                wrap->setFocusable(false);
+                wrap->style().margins(4, 0, 0, 0).noShrink();
+                wrap->setTooltip(std::move(tip));
+                if (!g.unicode.empty()) {
+                    auto *sl = wrap->add<ui::Label>(g.unicode, Font::Body);
+                    sl->setHitTransparent(true);
+                } else {
+                    auto *si = wrap->add<CachedImage>(ctx.images, g.image);
+                    si->setPlaceholder(C::None);
+                    si->style().size(14, 14);
+                    si->setHitTransparent(true);
+                }
+            }
+        }
+    }
     // Tags after the name: "APP" for bots, "EXT" for Slack Connect
     // users; the time 8 px after the last.
     if (bot)

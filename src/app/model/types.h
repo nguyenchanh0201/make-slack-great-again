@@ -46,6 +46,7 @@ struct User {
     std::string avatar;      // local path or URL
     std::string statusEmoji; // shortcode without colons
     std::string statusText;
+    int64_t     statusExpiration = 0; // epoch secs, 0 = never
     int32_t     tzOffset    = 0; // seconds east of UTC
     bool        hasTz       = false;
     bool        active      = false; // presence
@@ -71,6 +72,10 @@ struct User {
     // displayName from realName / profileName (no-op while both are empty):
     // full names first, or the profile name first; the handle last.
     void             resolveName(bool realNames);
+    bool             hasActiveStatus(int64_t nowSecs) const {
+        return (!statusEmoji.empty() || !statusText.empty()) &&
+               (statusExpiration == 0 || statusExpiration > nowSecs);
+    }
 };
 
 enum class ConvKind : uint8_t { Channel, Private, Dm, Group };

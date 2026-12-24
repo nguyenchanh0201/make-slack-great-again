@@ -70,6 +70,11 @@ constexpr int64_t     kSavedGapMs              = 5 * 60'000; // kRemindersRefres
 constexpr int64_t     kScheduledGapMs          = 5 * 60'000; // ones scheduled elsewhere
 constexpr int64_t     kScheduledSentSlackMs    = 15'000;     // re-list this long after one is due
 constexpr int64_t     kUsersRefreshGapMs       = 24 * 60 * 60'000;
+constexpr int64_t     kTeamDndGapMs            = 5 * 60'000;
+constexpr int64_t     kDmStatusRefreshGapMs    = 10 * 60'000;
+// shortcut: past 10 pages of users.list a status refresh reads only DM partners; when a big
+// workspace needs channel colleagues too, refresh the authors on screen.
+constexpr size_t      kStatusRosterMax         = 2000;
 constexpr int64_t     kLookupRetryTransientMs  = 10 * 60'000; // a failed users.info after a 5xx
 constexpr int64_t     kDmSweepGapSecs          = 12 * 3600;   // across restarts, via the cache
 constexpr int         kOffRosterProbeMs        = 90'000;
@@ -250,7 +255,7 @@ struct SlackBackend::Read {
     Backend::Done connectDone;
     int           connectPending = 0;
     std::string   connectError;
-    bool          usersLoaded = false, usersLoading = false, convsLoaded = false, started = false;
+    bool          usersLoaded = false, usersLoading = false, usersFromCache = false, convsLoaded = false, started = false;
     bool          convListRestricted = false, dmActivitySwept = false;
     bool          directoryLoading = false; // loadChannelDirectory
     int64_t       lastDirectory    = 0;     // now() of its last complete list
@@ -262,7 +267,12 @@ struct SlackBackend::Read {
 
     void                          startLoads();
     void                          connectSettled();
-    void                          mergeUsers(std::vector<model::User> users);
+    void mergeUsers(std::vector<model::User> users, const readstate::DispatchContext &ctx);
+    // The last request out when a user's status last came by event (or was
+    // set here): answers to it and to earlier ones don't touch the status.
+    std::unordered_map<std::string, uint64_t> statusStamp;
+    bool statusNewer(const std::string &id, const readstate::DispatchContext &ctx) const;
+    void keepNewerStatus(model::User &u, const readstate::DispatchContext &ctx);
     void                          noteOffRoster(const std::unordered_set<std::string> &inSnapshot);
     void                          loadConversations(std::function<void(const std::string &)> done);
     void                          loadViaWebClient(std::function<void(const std::string &)> done);
@@ -276,6 +286,7 @@ struct SlackBackend::Read {
     std::vector<Backend::Command> serverCommands;     // commands.list (session tokens)
     uint64_t                      commandsRev    = 1; // moves with serverCommands
     bool                          commandsLoaded = false;
+    std::vector<Backend::StatusPreset> workspacePresets;
 
     // ── Names (setNamesMode) ────────────────────────────────────────────────
     // Slack's "Names" preference as last read (mapjson::namesOverride /
@@ -311,6 +322,14 @@ struct SlackBackend::Read {
     void requestPresence(UserRef u, bool background);
     void pollDmPresence();
     void refreshSelfPresence(std::function<void()> then = {});
+    // Everyone's status again (a gap in the events, a roster from the cache).
+    void refreshStatuses();
+    // Mine and the recent DM partners'; offRosterOnly: partners users.list never names.
+    void refreshDmUserStatuses(bool offRosterOnly = false);
+    bool statusesAgain = false; // asked while a users.list was running
+    bool statusesStale = false; // the events began after the launch had read some
+    void refreshTeamDnd();
+    int64_t lastDnd = 0, lastStatusRefresh = 0;
 
     // ── Stars and saved items (server snapshots, diffed) ────────────────────
     bool                                     starsUnavailable = false, starsPrimed = false;
@@ -914,10 +933,11 @@ void SlackBackend::connect(Done done) {
 void SlackBackend::Read::startLoads() {
     // In this order: self presence, conversations (then emoji), stars,
     // users, user groups, saved items. A users.list less than a day old
-    // stands in the cache: no new one (a big org's takes hours), people it
-    // lacks are looked up one by one (fetchUserIfNeeded), and the daily
-    // refresh brings the rest.
+    // stands in the cache: connect() waits for no new one (a big org's takes
+    // hours), people it lacks are looked up one by one (fetchUserIfNeeded),
+    // and refreshStatuses or the daily refresh brings the rest.
     const bool cachedUsers = usersAt > 0 && base::nowSecs() - usersAt < kUsersRefreshGapMs / 1000;
+    usersFromCache         = cachedUsers;
     connectPending         = cachedUsers ? 1 : 2;
     connectError.clear();
     refreshSelfPresence();
@@ -967,7 +987,8 @@ void SlackBackend::Read::connectSettled() {
         return;
     started         = true;
     const int64_t t = now();
-    lastRoster = lastUsers = lastStarred = lastSaved = lastScheduled = lastSelf = lastPresence = t;
+    lastRoster = lastUsers = lastStarred = lastSaved = lastScheduled = lastSelf = lastPresence =
+        lastDnd = lastStatusRefresh = t;
     lastBg                                                                                     = t;
     // The daily users.list counts from the last one, this run's or the cache's.
     if (usersAt > 0)
@@ -976,7 +997,12 @@ void SlackBackend::Read::connectSettled() {
     // cache may already have them); presence starts with the hot set.
     pollUnreadCounts();
     lastCounts = t;
-    pollDmPresence();
+    b.syncPresenceSubscription();
+    if (!b.hasRtmPresence())
+        pollDmPresence();
+    if (usersFromCache || statusesStale)
+        refreshStatuses();
+    refreshTeamDnd();
     // After the roster: the list names its conversations by id.
     refreshScheduled();
     loadEmoji();
@@ -991,11 +1017,11 @@ void SlackBackend::Read::loadUsers(std::function<void(const std::string &)> done
     // only known once the last page is in.
     auto seen    = std::make_shared<std::unordered_set<std::string>>();
     usersLoading = true;
-    paginate(
+    paginateObserved(
         "users.list",
         teamForm({{"limit", "200"}}),
         "members",
-        [this, seen](const json::Value &arr) {
+        [this, seen](const json::Value &arr, const readstate::DispatchContext &ctx) {
             std::vector<model::User> page;
             for (const json::Value u : arr) {
                 model::User m = mapjson::toUser(u);
@@ -1004,7 +1030,7 @@ void SlackBackend::Read::loadUsers(std::function<void(const std::string &)> done
                     page.push_back(std::move(m));
                 }
             }
-            mergeUsers(std::move(page));
+            mergeUsers(std::move(page), ctx);
         },
         [this, seen, done = std::move(done)](const std::string &err) {
             usersLoading = false;
@@ -1019,7 +1045,10 @@ void SlackBackend::Read::loadUsers(std::function<void(const std::string &)> done
                 fixGroupMembers();
                 later(kOffRosterProbeMs, [this] { reprobeOffRoster(); });
             }
+            const auto alive = b._alive; // `done` may end the backend
             done(err);
+            if (*alive && std::exchange(statusesAgain, false))
+                refreshStatuses();
         },
         0,
         lane,
@@ -1027,10 +1056,30 @@ void SlackBackend::Read::loadUsers(std::function<void(const std::string &)> done
     );
 }
 
+// Whether the user's status came (an event, my own setStatus) after this
+// answer's request went out: the answer may still carry the old one.
+bool SlackBackend::Read::statusNewer(const std::string &id, const readstate::DispatchContext &ctx)
+    const {
+    const auto it = statusStamp.find(id);
+    return it != statusStamp.end() && ctx.dispatchId <= it->second;
+}
+
+void SlackBackend::Read::keepNewerStatus(model::User &u, const readstate::DispatchContext &ctx) {
+    const UserRef r = s.findUser(u.id);
+    if (r == kNoUser || !statusNewer(u.id, ctx))
+        return;
+    const model::User &old = s.user(r);
+    u.statusEmoji          = old.statusEmoji;
+    u.statusText           = old.statusText;
+    u.statusExpiration     = old.statusExpiration;
+}
+
 // A users.list page merges: its rows win, known enrichment fills their gaps,
 // and users it omits are kept (Slack Connect peers are never in users.list;
 // departed members come back as deleted rows, not absences).
-void SlackBackend::Read::mergeUsers(std::vector<model::User> users) {
+void SlackBackend::Read::mergeUsers(
+    std::vector<model::User> users, const readstate::DispatchContext &ctx
+) {
     if (users.empty())
         return;
     for (model::User &u : users) {
@@ -1051,6 +1100,7 @@ void SlackBackend::Read::mergeUsers(std::vector<model::User> users) {
             // for a user only interned so far).
             u.active = old.active;
             u.dnd    = old.dnd;
+            keepNewerStatus(u, ctx);
         }
         s.addUser(std::move(u));
     }
@@ -1237,8 +1287,8 @@ void SlackBackend::setNamesMode(NamesMode mode) {
 }
 
 // Slack's "Names" preference, once per connect while it is asked for:
-// users.prefs.get, and team.prefs.get only when the user follows the
-// workspace default. Session tokens only (OAuth ones are refused both). On
+// users.prefs.get, and team.prefs.get when the user follows the workspace
+// default or its status presets aren't known. Session tokens only (OAuth ones are refused both). On
 // the paced lane: after what the connect waits for.
 void SlackBackend::Read::loadNames() {
     if (!session || namesMode != NamesMode::Service)
@@ -1253,8 +1303,11 @@ void SlackBackend::Read::loadNames() {
                 return;
             }
             namesOverride = mapjson::namesOverride(doc.root()["prefs"]);
+            if (auto p = mapjson::parseStatusPresets(doc.root()["prefs"]); !p.empty())
+                workspacePresets = std::move(p);
             applyNames();
-            if (namesOverride != 0 || bootDefault)
+            // The workspace's: its Names default, and its status presets.
+            if ((namesOverride != 0 || bootDefault) && !workspacePresets.empty())
                 return;
             call(
                 "team.prefs.get",
@@ -1263,6 +1316,10 @@ void SlackBackend::Read::loadNames() {
                     if (!err.empty()) {
                         LOG_WARN("slack", "team.prefs.get: %s", err.c_str());
                         return;
+                    }
+                    if (workspacePresets.empty()) {
+                        if (auto p = mapjson::parseStatusPresets(doc.root()["prefs"]); !p.empty())
+                            workspacePresets = std::move(p);
                     }
                     if (bootDefault) // userBoot answered meanwhile: it wins
                         return;
@@ -1279,6 +1336,10 @@ void SlackBackend::Read::loadNames() {
 // client.userBoot (the Grid roster) carries both prefs: the user's, and the
 // workspace's in team.prefs or in its workspaces[] entry.
 void SlackBackend::Read::bootNames(const json::Value &boot) {
+    if (auto p = mapjson::parseStatusPresets(boot["prefs"]); !p.empty())
+        workspacePresets = std::move(p);
+    else if (auto tp = mapjson::parseStatusPresets(boot["team"]["prefs"]); !tp.empty())
+        workspacePresets = std::move(tp);
     if (const int o = mapjson::namesOverride(boot["prefs"]); o != mapjson::kNoPref)
         namesOverride = o;
     int d = mapjson::namesDefault(boot["team"]["prefs"]);
@@ -1383,6 +1444,7 @@ void SlackBackend::Read::applyRoster(std::vector<readstate::ConversationObservat
     fixGroupMembers();
     fetchMissingDmUsers();
     enrichDmActivity();
+    b.syncPresenceSubscription();
 }
 
 readstate::ReadDecision SlackBackend::Read::carryLocal(
@@ -1681,10 +1743,14 @@ void SlackBackend::Read::fetchUserIfNeeded(UserRef ref) {
         return;
     pendingUsers.insert(id);
     // A bot id (a bot post without a profile) resolves through bots.info.
-    call(
+    callObserved(
         bot ? "bots.info" : "users.info",
         net::formEncode({{bot ? "bot" : "user", id}}),
-        [this, id, bot](const json::Document &doc, const std::string &err) {
+        [this, id, bot](
+            const json::Document             &doc,
+            const std::string                &err,
+            const readstate::DispatchContext &ctx
+        ) {
             pendingUsers.erase(id);
             // A lost connection or a cancel says nothing about the id: the
             // next page asks again. Anything else waits out the backoff.
@@ -1713,6 +1779,11 @@ void SlackBackend::Read::fetchUserIfNeeded(UserRef ref) {
                 offRoster.insert(u.id); // only the daily re-probe refreshes it
                 probedAt[u.id] = now();
                 extrasChanged();
+            }
+            if (const UserRef r = s.findUser(u.id); r != kNoUser) {
+                u.active = s.user(r).active;
+                u.dnd    = s.user(r).dnd;
+                keepNewerStatus(u, ctx);
             }
             s.usersChanged(s.addUser(std::move(u)));
         }
@@ -1765,10 +1836,14 @@ void SlackBackend::Read::reprobeOffRoster() {
         extrasChanged();
     for (const auto &[last, id] : due) {
         probedAt[id] = t; // at request time: a failure waits a day
-        call(
+        callObserved(
             "users.info",
             net::formEncode({{"user", id}}),
-            [this](const json::Document &doc, const std::string &err) {
+            [this](
+                const json::Document             &doc,
+                const std::string                &err,
+                const readstate::DispatchContext &ctx
+            ) {
                 if (!err.empty())
                     return;
                 model::User   u = mapjson::toUser(doc.root()["user"]);
@@ -1777,6 +1852,7 @@ void SlackBackend::Read::reprobeOffRoster() {
                     return;
                 u.active = s.user(r).active;
                 u.dnd    = s.user(r).dnd;
+                keepNewerStatus(u, ctx);
                 s.usersChanged(s.addUser(std::move(u)));
             },
             Lane::Background
@@ -1840,6 +1916,166 @@ void SlackBackend::Read::pollDmPresence() {
     for (size_t i = 0; i < batch; ++i)
         requestPresence(dms[hot + (presenceIdx + i) % rest].second, true);
     presenceIdx = (presenceIdx + batch) % rest;
+}
+
+void SlackBackend::Read::refreshStatuses() {
+    if (s.userCount() > kStatusRosterMax) {
+        refreshDmUserStatuses();
+        return;
+    }
+    if (usersLoading) { // its first pages may predate the change
+        statusesAgain = true;
+        return;
+    }
+    loadUsers(
+        [this](const std::string &err) {
+            if (err.empty())
+                lastUsers = now(); // the daily one counts from here
+            refreshDmUserStatuses(err.empty());
+        } // a few pages, not behind the paced lane's sweep of every DM
+    );
+}
+
+void SlackBackend::Read::refreshDmUserStatuses(bool offRosterOnly) {
+    if (s.me != kNoUser && !offRosterOnly) {
+        callObserved(
+            "users.profile.get",
+            {},
+            [this](
+                const json::Document             &doc,
+                const std::string                &err,
+                const readstate::DispatchContext &ctx
+            ) {
+                if (!err.empty() || s.me == kNoUser || statusNewer(s.user(s.me).id, ctx))
+                    return;
+                const json::Value p   = doc.root()["profile"];
+                model::User      &me  = s.user(s.me);
+                std::string       em  = mapjson::statusEmoji(p["status_emoji"].str());
+                std::string       txt = std::string(str::trim(p["status_text"].str()));
+                int64_t           exp = p["status_expiration"].integer();
+                if (exp > 0 && exp <= base::nowSecs()) {
+                    em.clear();
+                    txt.clear();
+                    exp = 0;
+                }
+                if (me.statusEmoji != em || me.statusText != txt || me.statusExpiration != exp) {
+                    me.statusEmoji      = std::move(em);
+                    me.statusText       = std::move(txt);
+                    me.statusExpiration = exp;
+                    s.usersChanged(s.me);
+                }
+            },
+            Lane::Background
+        );
+    }
+    std::vector<std::pair<Ts, std::string>> dms;
+    for (ConvRef r = 0; r < s.conversationCount(); ++r) {
+        const model::Conversation &c = s.conversation(r);
+        if (c.kind == model::ConvKind::Dm && c.dmUser != kNoUser && c.dmUser != s.me) {
+            const model::User &u = s.user(c.dmUser);
+            if (!u.id.empty() && !u.bot && !mapjson::isSlackSystemUser(u.id) &&
+                (!offRosterOnly || offRoster.count(u.id)))
+                dms.emplace_back(c.latest, u.id);
+        }
+    }
+    std::sort(dms.begin(), dms.end(), [](const auto &a, const auto &b) {
+        return a.first > b.first;
+    });
+    constexpr size_t kMaxRefresh = 24;
+    if (dms.size() > kMaxRefresh)
+        dms.resize(kMaxRefresh);
+    for (const auto &[ts, id] : dms) {
+        (void)ts;
+        callObserved(
+            "users.info",
+            net::formEncode({{"user", id}}),
+            [this](
+                const json::Document             &doc,
+                const std::string                &err,
+                const readstate::DispatchContext &ctx
+            ) {
+                if (!err.empty())
+                    return;
+                model::User   u = mapjson::toUser(doc.root()["user"]);
+                const UserRef r = s.findUser(u.id);
+                if (u.id.empty() || r == kNoUser)
+                    return;
+                u.active = s.user(r).active;
+                u.dnd    = s.user(r).dnd;
+                keepNewerStatus(u, ctx);
+                s.usersChanged(s.addUser(std::move(u)));
+            },
+            Lane::Background
+        );
+    }
+}
+
+void SlackBackend::Read::refreshTeamDnd() {
+    // Mine apart: only dnd.info tells a snooze.
+    callObserved(
+        "dnd.info",
+        {},
+        [this](
+            const json::Document             &doc,
+            const std::string                &err,
+            const readstate::DispatchContext &ctx
+        ) {
+            if (err.empty() && ctx.dispatchId > b._selfDndStamp)
+                b.applySelfDnd(doc.root());
+        },
+        Lane::Background
+    );
+    std::vector<std::string> ids;
+    for (ConvRef r = 0; r < s.conversationCount(); ++r) {
+        const model::Conversation &c = s.conversation(r);
+        if (c.kind == model::ConvKind::Dm && c.dmUser != kNoUser && c.dmUser != s.me) {
+            const model::User &u = s.user(c.dmUser);
+            if (!u.id.empty() && !u.bot && !u.placeholder && !mapjson::isSlackSystemUser(u.id))
+                ids.push_back(u.id);
+        }
+    }
+    if (ids.empty())
+        return;
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    constexpr size_t kBatch = 50; // Slack's limit
+    for (size_t i = 0; i < ids.size(); i += kBatch) {
+        std::string joined;
+        const size_t end = std::min(ids.size(), i + kBatch);
+        for (size_t j = i; j < end; ++j) {
+            if (!joined.empty())
+                joined += ',';
+            joined += ids[j];
+        }
+        call(
+            "dnd.teamInfo",
+            net::formEncode({{"users", joined}}),
+            [this](const json::Document &doc, const std::string &err) {
+                if (!err.empty()) {
+                    LOG_WARN("slack", "dnd.teamInfo: %s", err.c_str());
+                    return;
+                }
+                int     changed = 0;
+                UserRef last    = kNoUser;
+                for (const json::Value entry : doc.root()["users"]) {
+                    const UserRef r = s.findUser(entry.key());
+                    if (r == kNoUser)
+                        continue;
+                    const bool dnd = mapjson::dndActive(entry);
+                    if (s.user(r).dnd != dnd) {
+                        s.user(r).dnd = dnd;
+                        ++changed;
+                        last = r;
+                    }
+                }
+                if (changed == 1)
+                    s.usersChanged(last);
+                else if (changed)
+                    s.usersChanged();
+            },
+            Lane::Background
+        );
+    }
 }
 
 void SlackBackend::Read::refreshSelfPresence(std::function<void()> then) {
@@ -2778,6 +3014,9 @@ void SlackBackend::Read::tick() {
     const int64_t t = now();
     // (1) The socket (if any) is still connected: a no-op while healthy.
     b.realtimeTick();
+    s.expireStatuses(base::nowSecs());
+    if (b._selfDndUntil > 0 && b._selfDndUntil <= base::nowSecs())
+        b.applySelfDnd({}); // over: no event says so, and it holds notifications
     const bool    push      = b.hasRealtimePush();
     // (0) No push: reload the roster ourselves (new DMs and channels). A
     // push workspace hears of them (and backfills on a reconnect).
@@ -2839,9 +3078,17 @@ void SlackBackend::Read::tick() {
         refreshSections();
     // Others' presence draws only in the window: none while it is hidden
     // (showing it again asks at once: setWindowVisible).
-    if (visible && t - lastPresence >= kPresencePollGapMs) {
+    if (!b.hasRtmPresence() && visible && t - lastPresence >= kPresencePollGapMs) {
         lastPresence = t;
         pollDmPresence();
+    }
+    if (t - lastDnd >= kTeamDndGapMs) {
+        lastDnd = t;
+        refreshTeamDnd();
+    }
+    if (!b.pushConnected() && t - lastStatusRefresh >= kDmStatusRefreshGapMs) {
+        lastStatusRefresh = t;
+        refreshStatuses();
     }
     if (t - lastSelf >= kSelfPresenceGapMs) {
         lastSelf = t;
@@ -3956,7 +4203,12 @@ ConvRef SlackBackend::mergeConversation(
             fresh.mentions                 = cur.mentions;
         }
     }
-    return _store.addConversation(std::move(fresh));
+    const bool    newDm = fresh.kind == model::ConvKind::Dm &&
+                       _store.findConversation(fresh.id) == kNoConv;
+    const ConvRef c     = _store.addConversation(std::move(fresh));
+    if (newDm)
+        syncPresenceSubscription();
+    return c;
 }
 
 uint64_t SlackBackend::noteLocalMark(const std::string &channel, Ts desired) {
@@ -4963,6 +5215,29 @@ model::Backend::Capabilities SlackBackend::capabilities() const {
 
 void SlackBackend::refreshSelfPresence(std::function<void()> then) {
     _read->refreshSelfPresence(std::move(then));
+}
+
+void SlackBackend::refreshStatuses() {
+    _read->refreshStatuses();
+}
+
+bool SlackBackend::statusesWaitForLaunch() {
+    if (_read->started)
+        return false;
+    _read->statusesStale = _read->usersLoading || _read->usersLoaded;
+    return true;
+}
+
+void SlackBackend::noteStatus(const std::string &userId) {
+    _read->statusStamp[userId] = _nextDispatchId;
+}
+
+void SlackBackend::refreshTeamDnd() {
+    _read->refreshTeamDnd();
+}
+
+std::vector<model::Backend::StatusPreset> SlackBackend::statusPresets() const {
+    return _read->workspacePresets;
 }
 
 model::Backend::SelfPresence SlackBackend::selfPresence() const {

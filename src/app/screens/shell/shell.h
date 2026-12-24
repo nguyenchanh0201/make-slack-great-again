@@ -553,6 +553,8 @@ private:
     ui::Popup                             *_forward        = nullptr; // the open forward dialog
 
     settings::SettingsDialog *_settingsDlg   = nullptr;
+    // The status dialog last shown: only compared with the open popups.
+    const ui::Popup *_statusDlg = nullptr;
     // What the message views were built with (a change rebuilds them).
     bool                      _builtPreviews = true, _built24h = false, _builtAnimate = true;
     std::string               _builtLanguage; // the date language the rows were built in

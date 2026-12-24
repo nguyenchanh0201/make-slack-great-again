@@ -255,6 +255,7 @@ void RtmPresence::onText(const std::string &text) {
         const bool gap = _hadHello;
         _hadHello      = true;
         refreshState();
+        sendPresenceSub();
         if (onHello)
             onHello(gap);
         return;
@@ -302,6 +303,26 @@ void RtmPresence::sendTickle(bool force) {
         return;
     _lastTickle = now;
     _ws->sendText("{\"type\":\"tickle\"}");
+}
+
+void RtmPresence::subscribePresence(std::vector<std::string> userIds) {
+    std::sort(userIds.begin(), userIds.end());
+    userIds.erase(std::unique(userIds.begin(), userIds.end()), userIds.end());
+    if (userIds == _subscribedIds)
+        return;
+    _subscribedIds = std::move(userIds);
+    sendPresenceSub();
+}
+
+void RtmPresence::sendPresenceSub() {
+    if (!live() || _subscribedIds.empty())
+        return;
+    json::Writer w;
+    w.beginObject().key("type").value("presence_sub").key("ids").beginArray();
+    for (const std::string &id : _subscribedIds)
+        w.value(id);
+    w.endArray().endObject();
+    _ws->sendText(w.take());
 }
 
 void RtmPresence::onIdle() {

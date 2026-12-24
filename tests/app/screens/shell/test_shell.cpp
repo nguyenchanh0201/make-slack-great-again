@@ -4337,6 +4337,30 @@ TEST("huddles: the start notifies once with Join; the pill and the banner follow
     CHECK(lastNotification(nullptr) == quiet);
 }
 
+TEST("notifications: none for messages and huddles while mine are paused") {
+    TwoWorkspaces w;
+    w.fa.huddles          = true;
+    Store         &a      = w.a;
+    const uint64_t before = lastNotification(nullptr);
+    a.user(a.me).dnd      = true;
+    a.usersChanged(a.me);
+    w.post(a, "D0MIRA", "psst");
+    a.updateConversation(a.findConversation("C0GENERAL"), [&](Conversation &c) {
+        c.huddleActive       = true;
+        c.huddleParticipants = {a.findUser("U0MIRA")};
+    });
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    // The other workspace's are not; nor mine once it is over.
+    w.post(w.b, "C0GENERAL", "over here");
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+    const uint64_t other = lastNotification(nullptr);
+    a.user(a.me).dnd     = false;
+    a.usersChanged(a.me);
+    w.post(a, "D0MIRA", "back?");
+    CHECK(until([&] { return lastNotification(nullptr) > other; }));
+}
+
 TEST("reminders: the due notification names the place; its click opens the message") {
     TwoWorkspaces w;
     Store        &a       = w.a;

@@ -526,11 +526,17 @@ public:
             // The "EXT" pill after a Slack Connect peer's name.
             if (u.stranger)
                 screens::addTagBadge(this, true, true)->style().margins(6, 0, 0, 0);
-            if (!u.statusEmoji.empty()) {
+            const int64_t nowSecs = base::nowSecs();
+            if (u.hasActiveStatus(nowSecs) && !u.statusEmoji.empty()) {
                 const model::Store::EmojiGlyph g = store.emojiFor(u.statusEmoji);
                 // Hovered, the status itself (its text, else the emoji's name).
-                std::string                    tip =
+                std::string tip =
                     u.statusText.empty() ? str::concat({":", u.statusEmoji, ":"}) : u.statusText;
+                if (u.statusExpiration > nowSecs)
+                    tip += str::concat(
+                        {" \xC2\xB7 ",
+                         i18n::arg(tr("Clears %1"), base::formatDateTime(u.statusExpiration))}
+                    );
                 if (!g.unicode.empty()) {
                     auto *s = add<Tipped<Label>>(std::move(tip), g.unicode, Font::Body);
                     status  = s;
@@ -1263,12 +1269,17 @@ uint64_t Sidebar::userShape() const {
         const auto &cv = store.conversation(r->conv);
         if (cv.kind != ConvKind::Dm)
             continue;
-        const model::User &u = store.user(cv.dmUser);
+        const model::User &u       = store.user(cv.dmUser);
+        const int64_t      nowSecs = base::nowSecs();
+        const bool         hasSt   = u.hasActiveStatus(nowSecs) && !u.statusEmoji.empty();
         mix(u.avatar);
         mix(u.label());
         mix(u.stranger ? "1" : "0");
-        mix(u.statusEmoji);
-        if (!u.statusEmoji.empty()) {
+        mix(hasSt ? "1" : "0");
+        if (hasSt) {
+            mix(u.statusEmoji);
+            mix(u.statusText);
+            mix(str::number(u.statusExpiration));
             const model::Store::EmojiGlyph g = store.emojiFor(u.statusEmoji);
             mix(g.unicode);
             mix(g.image);

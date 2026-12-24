@@ -632,10 +632,19 @@ TEST("slack cache: both names and Slack's Names answer show before the network d
     wipe();
 }
 
-TEST("slack cache: a users.list under a day old stands in; a warm start lists no users") {
+TEST("slack cache: a users.list under a day old stands in; a big workspace's warm start lists no users") {
     if (!haveServer())
         return;
-    coldStart();
+    wipe();
+    {
+        Env         e;
+        std::string big = R"({"users.list": {"ok": true, "members": [
+              {"id": "UMIRA", "name": "mira", "profile": {"real_name": "Mira Okafor"}})";
+        for (int i = 0; i < 2000; ++i)
+            big += str::concat({R"(,{"id": "UB)", str::number(i), R"(", "name": "b"})"});
+        set(big + R"(], "response_metadata": {"next_cursor": ""}}})");
+        REQUIRE(e.connect());
+    }
     ctl("POST", "/_ctl/reset");
     set(kWorkspace);
     // A DM with someone the cached list never had.
@@ -679,6 +688,71 @@ TEST("slack read: connect is done once the conversations are in, users may follo
     CHECK(e.store.user(e.c("D1").dmUser).placeholder);
     REQUIRE(pumpUntil([&] { return !e.be->connecting(); }, 5000));
     CHECK_STR(e.store.displayName(e.conv("D1")), "Mira Okafor");
+    wipe();
+}
+
+TEST("slack cache: User::statusExpiration survives a cache round-trip") {
+    if (!haveServer())
+        return;
+    wipe();
+    ctl("POST", "/_ctl/reset");
+    set(kWorkspace);
+    const int64_t futureExp = base::nowSecs() + 7200;
+    set(str::concat(
+        {R"({"users.list": {"ok": true, "members": [
+              {"id": "UME", "name": "me", "profile": {"real_name": "Me Myself"}},
+              {"id": "UMIRA", "name": "mira",
+               "profile": {"real_name": "Mira Okafor", "status_emoji": ":calendar:",
+                           "status_text": "In a meeting", "status_expiration": )",
+         str::number(futureExp),
+         R"(}}], "response_metadata": {"next_cursor": ""}}})"}
+    ));
+    {
+        Env e(false);
+        REQUIRE(e.connect());
+        REQUIRE(pumpUntil([&] {
+            return e.store.user(e.store.findUser("UMIRA")).statusExpiration == futureExp;
+        }));
+    }
+    Env e(false);
+    REQUIRE(e.warm);
+    const model::User &mira = e.store.user(e.store.findUser("UMIRA"));
+    CHECK_STR(mira.statusEmoji, "calendar");
+    CHECK_STR(mira.statusText, "In a meeting");
+    CHECK(mira.statusExpiration == futureExp);
+    wipe();
+}
+
+TEST("slack cache: a warm start re-reads the status of a colleague without a DM") {
+    if (!haveServer())
+        return;
+    const auto members = [](const char *status) {
+        return str::concat(
+            {R"({"users.list": {"ok": true, "members": [
+              {"id": "UME", "name": "me", "profile": {"real_name": "Me Myself"}},
+              {"id": "UMIRA", "name": "mira", "profile": {"real_name": "Mira Okafor"}},
+              {"id": "UCOL", "name": "col", "profile": {"real_name": "Col League",
+               "status_text": ")",
+             status,
+             R"("}}], "response_metadata": {"next_cursor": ""}}})"}
+        );
+    };
+    wipe();
+    {
+        Env e;
+        set(members("Lunch"));
+        REQUIRE(e.connect());
+    }
+    ctl("POST", "/_ctl/reset");
+    set(kWorkspace);
+    set(members("WFH"));
+    Env e(false);
+    REQUIRE(e.warm);
+    CHECK_STR(e.store.user(e.store.findUser("UCOL")).statusText, "Lunch");
+    REQUIRE(e.connect());
+    CHECK(pumpUntil([&] {
+        return e.store.user(e.store.findUser("UCOL")).statusText == "WFH";
+    }, 3000));
     wipe();
 }
 

@@ -70,7 +70,7 @@ uint32_t nowMs() {
 ProfileCard::ProfileCard(
     screens::Context &ctx, Avatars &avatars, ProfileCards &owner, model::UserRef user
 )
-    : _ctx(ctx), _owner(owner), _user(user) {
+    : _ctx(ctx), _avatars(avatars), _owner(owner), _user(user) {
     setCard(false);  // painted here
     setModal(false); // a hover card: no focus grab, no outside-press close
     setPaintOutset(uint8_t(kShadow + 4));
@@ -127,10 +127,26 @@ void ProfileCard::build() {
                                          : nullptr;
     _role = role ? oneLineLayout(role, px(13, true, Primary), kWidth - 2 * kPad, k) : nullptr;
     _name = oneLineLayout(u.label(), px(16, true, Primary), textW - kDotGap - kDot, k);
-    std::string status = emoji::toUnicode(u.statusEmoji);
-    if (!u.statusText.empty())
-        status = status.empty() ? u.statusText : str::concat({status, " ", u.statusText});
-    _status = status.empty() ? nullptr : oneLineLayout(status, px(13, false, Secondary), textW, k);
+    const int64_t now = base::nowSecs();
+    _statusImg.reset();
+    _status.reset();
+    if (u.hasActiveStatus(now)) {
+        const model::Store::EmojiGlyph g =
+            u.statusEmoji.empty() ? model::Store::EmojiGlyph{} : _ctx.store().emojiFor(u.statusEmoji);
+        std::string status = g.unicode;
+        if (status.empty() && !g.image.empty())
+            _statusImg = _avatars.get(g.image, 32);
+        if (!u.statusText.empty())
+            status = status.empty() ? u.statusText : str::concat({status, " ", u.statusText});
+        if (u.statusExpiration > now) {
+            std::string exp = i18n::arg(tr("Clears %1"), base::formatDateTime(u.statusExpiration));
+            status          = status.empty() ? std::move(exp)
+                                             : str::concat({status, " \xC2\xB7 ", exp});
+        }
+        const float imgW = _statusImg ? 20.f : 0.f;
+        if (!status.empty())
+            _status = oneLineLayout(status, px(13, false, Secondary), textW - imgW, k);
+    }
     _title = u.title.empty() ? nullptr : oneLineLayout(u.title, px(13, false, Secondary), textW, k);
     buildEmail();
     if (u.hasTz) {
@@ -236,8 +252,8 @@ void ProfileCard::paint(gfx::Painter &p) {
     }
     const float detailH = std::ceil(px(13, false, Primary).size * 1.4f);
     const float textX   = kPad + kAv + kAvGap;
-    const float colH =
-        std::ceil(_name->height()) + (_status ? detailH + 4 : 0) + (_title ? detailH + 4 : 0);
+    const float colH = std::ceil(_name->height()) +
+                       (_status || _statusImg ? detailH + 4 : 0) + (_title ? detailH + 4 : 0);
     float ty = av.y + std::max(0.f, std::floor((kAv - colH) / 2));
     _name->paint(p, snapPx({textX, ty}));
     const float  cy = ty + _name->height() / 2;
@@ -252,11 +268,23 @@ void ProfileCard::paint(gfx::Painter &p) {
     else
         p.strokeCircle(dot, kDot / 2 - 0.6f, 1.2f, tone(Tertiary));
     ty += std::ceil(_name->height());
-    for (const text::Layout *l : {_status.get(), _title.get()})
-        if (l) {
-            l->paint(p, snapPx({textX, ty + std::floor((detailH + 4 - l->height()) / 2)}));
-            ty += detailH + 4;
+    if (_status || _statusImg) {
+        float sx = textX;
+        if (_statusImg && !_statusImg->empty()) {
+            const float iy = ty + std::floor((detailH + 4 - 16) / 2);
+            p.drawBitmap(_statusImg->view(), {sx, iy, 16, 16}, gfx::Sampling::Smooth);
+            sx += 20;
         }
+        if (_status)
+            _status->paint(
+                p, snapPx({sx, ty + std::floor((detailH + 4 - _status->height()) / 2)})
+            );
+        ty += detailH + 4;
+    }
+    if (_title) {
+        _title->paint(p, snapPx({textX, ty + std::floor((detailH + 4 - _title->height()) / 2)}));
+        ty += detailH + 4;
+    }
     if (_emailH <= 0 && _clockH <= 0 && !_message)
         return;
     const float div = _headerH + _bodyH;

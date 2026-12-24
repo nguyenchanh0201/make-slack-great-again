@@ -163,6 +163,7 @@ void Store::clear() {
     _customEmoji.clear();
     customEmojiChanged();
     myGroups.clear();
+    statusPauseUntil = 0;
     workspaceId.clear();
     workspaceName.clear();
     workspaceIcon.clear();
@@ -226,6 +227,28 @@ void Store::usersChanged(UserRef u) {
     emit({ChangeKind::Users});
 }
 
+bool Store::expireStatuses(int64_t nowSecs) {
+    int     changed = 0;
+    UserRef last    = kNoUser;
+    for (size_t i = 0; i < _users.size(); ++i) {
+        User &u = _users[i];
+        if (u.statusExpiration > 0 && u.statusExpiration <= nowSecs) {
+            if (!u.statusEmoji.empty() || !u.statusText.empty() || u.statusExpiration != 0) {
+                u.statusEmoji.clear();
+                u.statusText.clear();
+                u.statusExpiration = 0;
+                ++changed;
+                last = UserRef(i);
+            }
+        }
+    }
+    if (changed == 1)
+        usersChanged(last);
+    else if (changed > 1)
+        usersChanged();
+    return changed > 0;
+}
+
 namespace {
 
 uint64_t mixHash(uint64_t h, std::string_view v) {
@@ -279,6 +302,7 @@ void Store::noteUserRevisions() {
         };
         h = mixHash(h, std::string_view(flags, sizeof flags));
         h = mixHash(h, std::string_view(reinterpret_cast<const char *>(&u.tzOffset), 4));
+        h = mixHash(h, std::string_view(reinterpret_cast<const char *>(&u.statusExpiration), 8));
         h |= 1; // never 0: a new slot always differs
         if (h != _profileHash[i]) {
             _profileHash[i] = h;

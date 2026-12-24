@@ -1627,6 +1627,435 @@ TEST("dm zero events: remote read clears own-newer DM via reconciliation without
     CHECK(appends == 0);
 }
 
+TEST("slack status: user_profile_changed, expired status_expiration, parseStatusPresets, and presence_sub") {
+    if (!haveServer())
+        return;
+    // 1. mapjson::toUser clears already-expired status_expiration.
+    {
+        json::Document doc;
+        REQUIRE(doc.parse(
+            std::string_view(
+                R"({"id":"U1","name":"a","profile":{"real_name":"A","status_emoji":":bus:",
+                "status_text":"Commuting","status_expiration":1000}})"
+            ),
+            nullptr
+        ));
+        model::User u = slack::mapjson::toUser(doc.root());
+        CHECK(u.statusEmoji.empty());
+        CHECK(u.statusText.empty());
+        CHECK(u.statusExpiration == 0);
+    }
+    // 2. mapjson::parseStatusPresets parses array-of-arrays and JSON-string presets.
+    {
+        json::Document doc;
+        REQUIRE(doc.parse(
+            std::string_view(
+                R"({"custom_status_default_suggestions":"[[\":coffee:\",\"Coffee break\",\"30 minutes\"],[\":house:\",\"WFH\",\"Today\"]]"})"
+            ),
+            nullptr
+        ));
+        auto p = slack::mapjson::parseStatusPresets(doc.root());
+        REQUIRE(p.size() == 2);
+        CHECK_STR(p[0].emoji, "coffee");
+        CHECK_STR(p[0].text, "Coffee break");
+        CHECK(p[0].durationSecs == 1800);
+        CHECK_STR(p[1].emoji, "house");
+        CHECK_STR(p[1].text, "WFH");
+        CHECK(p[1].durationSecs == 86400);
+    }
+    // 3. user_profile_changed updates user status and RTM hello sends presence_sub.
+    Env e(true, false);
+    REQUIRE(e.connect());
+    REQUIRE(rtmLive(e));
+    REQUIRE(pumpUntil([&] { return Log().frame("ws:rtm", "presence_sub"); }));
+    const int64_t futureExp = base::nowSecs() + 3600;
+    REQUIRE(rtmPush(str::concat(
+        {R"({"type":"user_profile_changed","user":{"id":"UMIRA","name":"mira",
+            "profile":{"real_name":"Mira Okafor","status_emoji":":calendar:",
+            "status_text":"Syncing","status_expiration":)",
+         str::number(futureExp),
+         R"(}}})"}
+    )));
+    REQUIRE(pumpUntil([&] {
+        return e.store.user(e.store.findUser("UMIRA")).statusEmoji == "calendar";
+    }));
+    const model::User &mira = e.store.user(e.store.findUser("UMIRA"));
+    CHECK_STR(mira.statusText, "Syncing");
+    CHECK(mira.statusExpiration == futureExp);
+}
+
+// users.list and users.info with Mira (a DM) and UCOL (none) at `status`.
+static std::string statusAnswers(const std::string &status) {
+    const std::string mira = str::concat(
+        {R"({"id": "UMIRA", "name": "mira", "profile": {"real_name": "Mira Okafor",
+            "status_text": ")", status, R"("}})"}
+    );
+    return str::concat(
+        {R"({"users.info?user=UMIRA": {"ok": true, "user": )",
+         mira,
+         R"(}, "users.list": {"ok": true, "members": [
+            {"id": "UME", "name": "me", "profile": {"real_name": "Me Myself"}},)",
+         mira,
+         R"(,{"id": "UCOL", "name": "col", "profile": {"real_name": "Col League",
+            "status_text": ")", status, R"("}}], "response_metadata": {"next_cursor": ""}}})"}
+    );
+}
+
+TEST("slack status: a reconnect re-reads the status of a colleague without a DM") {
+    if (!haveServer())
+        return;
+    const std::string before = statusAnswers("Lunch");
+    Env               e(false, true, {}, before.c_str());
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    CHECK_STR(e.store.user(e.store.findUser("UCOL")).statusText, "Lunch");
+    set(statusAnswers("WFH"));
+    ctl("POST", "/_ctl/ws/close", R"({"code": 1001})");
+    CHECK(pumpUntil([&] {
+        return e.store.user(e.store.findUser("UCOL")).statusText == "WFH";
+    }, 3000));
+}
+
+TEST("slack status: a reconnect re-reads statuses ahead of the DM sweep") {
+    if (!haveServer())
+        return;
+    std::string list = R"({"users.conversations": {"ok": true, "channels": [)";
+    for (int i = 0; i < 60; ++i)
+        list += str::concat(
+            {i ? "," : "",
+             R"({"id": "D)",
+             str::number(100 + i),
+             R"(", "is_im": true, "user": "U)",
+             str::number(100 + i),
+             "\"}"}
+        );
+    list += R"(], "response_metadata": {"next_cursor": ""}}})";
+    Env e(false, true, {}, list.c_str());
+    set(statusAnswers("Lunch"));
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    // The sweep after connect first.
+    REQUIRE(pumpUntil([&] { return count("conversations.info") >= 60; }, 8000));
+    pumpFor(300);
+    const int infos = count("conversations.info");
+    set(statusAnswers("WFH"));
+    ctl("POST", "/_ctl/ws/close", R"({"code": 1001})");
+    REQUIRE(pumpUntil([&] {
+        return e.store.user(e.store.findUser("UCOL")).statusText == "WFH";
+    }, 8000));
+    CHECK(count("conversations.info") - infos < 30);
+}
+
+TEST("slack status: a second reconnect inside the gap re-reads statuses once it ends") {
+    if (!haveServer())
+        return;
+    const std::string before = statusAnswers("Lunch");
+    Env               e(false, true, {}, before.c_str());
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    const auto mira = [&] { return e.store.user(e.store.findUser("UMIRA")).statusText; };
+    set(statusAnswers("WFH"));
+    ctl("POST", "/_ctl/ws/close", R"({"code": 1001})");
+    REQUIRE(pumpUntil([&] { return mira() == "WFH"; }, 3000));
+    set(statusAnswers("In a meeting"));
+    ctl("POST", "/_ctl/ws/close", R"({"code": 1001})");
+    REQUIRE(pumpUntil([&] { return count("ws-open") == 3 && e.socket->connected(); }));
+    CHECK(mira() == "WFH"); // the 2 min gap (1.2 s here) still holds it
+    CHECK(pumpUntil([&] { return mira() == "In a meeting"; }, 4000));
+}
+
+// `n` DMs D100… with U100…, the later the more recent.
+static std::string manyDms(int n) {
+    std::string list = R"({"users.conversations": {"ok": true, "channels": [)";
+    for (int i = 0; i < n; ++i)
+        list += str::concat(
+            {i ? "," : "",
+             R"({"id": "D)",
+             str::number(100 + i),
+             R"(", "is_im": true, "user": "U)",
+             str::number(100 + i),
+             R"(", "latest": {"ts": ")",
+             str::number(1700000000 + i),
+             R"(.000000"}})"}
+        );
+    return list + R"(], "response_metadata": {"next_cursor": ""}}})";
+}
+
+TEST("slack status: dnd.teamInfo asks for at most 50 people a call") {
+    if (!haveServer())
+        return;
+    // teamInfo skips people known by id only: the DM partners need names.
+    std::string users = R"({"users.list": {"ok": true, "members": [{"id": "UME", "name": "me"})";
+    for (int i = 0; i < 120; ++i)
+        users += str::concat({R"(,{"id": "U)", str::number(100 + i), R"(", "name": "u"})"});
+    users += R"(], "response_metadata": {"next_cursor": ""}}})";
+    Env e(true, false, {}, manyDms(120).c_str());
+    set(users);
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return count("dnd.teamInfo") >= 3; }, 5000));
+    const Log log;
+    for (int i = 0; i < 3; ++i) {
+        const std::string ids(log.get("dnd.teamInfo", i)["form"]["users"].str());
+        CHECK(std::count(ids.begin(), ids.end(), ',') < 50);
+    }
+}
+
+TEST("slack status: my own snooze comes from dnd.info; a schedule counts only inside its hours") {
+    if (!haveServer())
+        return;
+    const std::string dnd = str::concat(
+        {R"({"dnd.info": {"ok": true, "dnd_enabled": false, "next_dnd_start_ts": 1,
+             "next_dnd_end_ts": 1, "snooze_enabled": true, "snooze_endtime": 4000000000},
+             "dnd.teamInfo": {"ok": true, "users": {
+               "UME": {"dnd_enabled": false, "next_dnd_start_ts": 1, "next_dnd_end_ts": 1}}}})"}
+    );
+    Env e(true, false, {}, dnd.c_str());
+    REQUIRE(e.connect());
+    CHECK(pumpUntil([&] { return e.store.user(e.store.me).dnd; }, 3000));
+    // Mira's schedule starts later: the event doesn't mark her yet.
+    REQUIRE(rtmLive(e));
+    REQUIRE(rtmPush(
+        R"({"type":"dnd_updated_user","user":"UMIRA","dnd_status":{"dnd_enabled":true,
+            "next_dnd_start_ts":4000000000,"next_dnd_end_ts":4000003600}})"
+    ));
+    REQUIRE(rtmPush(R"({"type":"presence_change","user":"UMIRA","presence":"active"})"));
+    REQUIRE(pumpUntil([&] { return e.store.user(e.store.findUser("UMIRA")).active; }));
+    CHECK_FALSE(e.store.user(e.store.findUser("UMIRA")).dnd);
+}
+
+TEST("slack status: a DM first seen while live joins the presence subscription") {
+    if (!haveServer())
+        return;
+    Env e(true, false);
+    REQUIRE(e.connect());
+    REQUIRE(rtmLive(e));
+    set(R"({"conversations.info?channel=D9": {"ok": true, "channel": {"id": "D9", "is_im": true,
+        "user": "UNEWDM", "latest": {"ts": "1800000000.000300"}}}})");
+    REQUIRE(rtmPush(
+        R"({"type":"message","channel":"D9","user":"UNEWDM","text":"hi","ts":"1800000000.000300"})"
+    ));
+    REQUIRE(pumpUntil([&] { return e.conv("D9") != kNoConv; }));
+    CHECK(pumpUntil([&] { return Log().frame("ws:rtm", "UNEWDM"); }));
+}
+
+TEST("slack status: over 500 DMs subscribe the most recent; the others are polled") {
+    if (!haveServer())
+        return;
+    Env e(true, false, {}, manyDms(520).c_str());
+    REQUIRE(e.connect());
+    REQUIRE(rtmLive(e));
+    REQUIRE(pumpUntil([&] { return Log().frame("ws:rtm", "\"U619\""); }));
+    pumpFor(200);
+    const Log log;
+    for (json::Value r : log.doc.root()) {
+        const std::string_view t = r["form"]["text"].str();
+        if (r["method"].str() != "ws:rtm" || t.find("presence_sub") == t.npos)
+            continue;
+        if (t.find(',', t.find("\"ids\"")) == t.npos)
+            continue; // only me: the hello came before the roster
+        // Each frame replaces the one before: the recent ones are in every one.
+        CHECK(t.find("\"U619\"") != t.npos);
+        CHECK(t.find("\"UME\"") != t.npos);
+        CHECK(t.find("\"U100\"") == t.npos);
+    }
+    CHECK_FALSE(e.be->hasRtmPresence()); // so the rotating poll goes on
+}
+
+TEST("slack status: the socket's first hello after the launch re-reads statuses") {
+    if (!haveServer())
+        return;
+    const std::string before = statusAnswers("Lunch");
+    Env               e(false, false, {}, before.c_str());
+    REQUIRE(e.connect());
+    CHECK_STR(e.store.user(e.store.findUser("UCOL")).statusText, "Lunch");
+    set(statusAnswers("WFH")); // nothing listened when this changed
+    e.socket = std::make_shared<slack::SocketMode>(app(), e.client, "xapp-test");
+    e.be->setRealtime(e.socket);
+    CHECK(pumpUntil([&] {
+        return e.store.user(e.store.findUser("UCOL")).statusText == "WFH";
+    }, 4000));
+}
+
+TEST("slack status: a slow users.list page does not undo a newer status event") {
+    if (!haveServer())
+        return;
+    const std::string before = statusAnswers("Lunch");
+    Env               e(false, true, {}, before.c_str());
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    std::string slow = statusAnswers("Lunch");
+    slow.replace(slow.find("Col League"), 10, "Col Renamed");
+    slow.insert(slow.size() - 2, R"(, "__delay": 0.6)");
+    set(slow);
+    const int lists = count("users.list");
+    ctl("POST", "/_ctl/ws/close", R"({"code": 1001})");
+    REQUIRE(pumpUntil([&] { return count("users.list") > lists && e.socket->connected(); }));
+    REQUIRE(push(envelope(
+        "late",
+        R"({"type":"user_status_changed","user":{"id":"UCOL","name":"col",
+            "profile":{"real_name":"New Name","status_text":"In a meeting"}}})"
+    )));
+    const auto col = [&] { return e.store.user(e.store.findUser("UCOL")); };
+    REQUIRE(pumpUntil([&] { return col().statusText == "In a meeting"; }, 400));
+    REQUIRE(pumpUntil([&] { return col().realName == "Col Renamed"; }, 3000)); // the page landed
+    CHECK_STR(col().statusText, "In a meeting");
+}
+
+TEST("slack status: a partial user event changes only the status it carries") {
+    if (!haveServer())
+        return;
+    Env e(true, false, {}, R"({"users.list": {"ok": true, "members": [
+        {"id": "UME", "name": "me"},
+        {"id": "UMIRA", "name": "mira", "tz_offset": 7200, "is_admin": true,
+         "profile": {"real_name": "Mira Okafor", "email": "mira@x.test",
+                     "status_text": "WFH", "status_emoji": ":house:"}}],
+        "response_metadata": {"next_cursor": ""}}})");
+    REQUIRE(e.connect());
+    REQUIRE(rtmLive(e));
+    const auto mira = [&]() -> const model::User & {
+        return e.store.user(e.store.findUser("UMIRA"));
+    };
+    CHECK_STR(mira().statusText, "WFH");
+    // As documented: no status, no time zone, no flags.
+    REQUIRE(rtmPush(R"({"type":"user_profile_changed","user":{"id":"UMIRA","name":"mira",
+        "profile":{"real_name":"Mira Okafor","display_name":"mira"}}})"));
+    REQUIRE(rtmPush(R"({"type":"presence_change","user":"UMIRA","presence":"active"})"));
+    REQUIRE(pumpUntil([&] { return mira().active; }));
+    CHECK_STR(mira().statusText, "WFH");
+    REQUIRE(rtmPush(R"({"type":"user_status_changed","user":{"id":"UMIRA","name":"mira",
+        "profile":{"real_name":"Mira Okafor","status_text":"In a meeting",
+                   "status_emoji":":calendar:","status_expiration":0}}})"));
+    REQUIRE(pumpUntil([&] { return mira().statusText == "In a meeting"; }));
+    CHECK(mira().hasTz && mira().tzOffset == 7200);
+    CHECK(mira().admin);
+    CHECK_STR(mira().email, "mira@x.test");
+}
+
+TEST("slack status: my own pause outlives the event everyone gets for it") {
+    if (!haveServer())
+        return;
+    Env e(true, false);
+    REQUIRE(e.connect());
+    REQUIRE(rtmLive(e));
+    const auto me = [&]() -> const model::User & { return e.store.user(e.store.me); };
+    // The poll agrees with the pause, as Slack's would.
+    set(R"({"dnd.info": {"ok": true, "dnd_enabled": false, "snooze_enabled": true,
+            "snooze_endtime": 4000000000}})");
+    e.be->setDnd(60, {});
+    REQUIRE(pumpUntil([&] { return me().dnd; }));
+    // It names tonight's schedule, never the snooze.
+    REQUIRE(rtmPush(R"({"type":"dnd_updated_user","user":"UME","dnd_status":{"dnd_enabled":true,
+        "next_dnd_start_ts":4000000000,"next_dnd_end_ts":4000003600}})"));
+    REQUIRE(rtmPush(R"({"type":"presence_change","user":"UMIRA","presence":"active"})"));
+    REQUIRE(pumpUntil([&] { return e.store.user(e.store.findUser("UMIRA")).active; }));
+    CHECK(me().dnd);
+    // Ended on the phone: the event meant for me says so.
+    REQUIRE(rtmPush(R"({"type":"dnd_updated","user":"UME","dnd_status":{"dnd_enabled":false,
+        "next_dnd_start_ts":1,"next_dnd_end_ts":1,"snooze_enabled":false}})"));
+    CHECK(pumpUntil([&] { return !me().dnd; }, 1000));
+}
+
+TEST("slack status: Resume ends quiet hours too; the end of a status's pause leaves them") {
+    if (!haveServer())
+        return;
+    // Inside the schedule's hours, before and after the snooze.
+    const std::string hours = str::concat(
+        {R"("dnd_enabled": true, "next_dnd_start_ts": 1, "next_dnd_end_ts": )",
+         str::number(base::nowSecs() + 7200)}
+    );
+    const std::string answers = str::concat(
+        {R"({"dnd.info": {"ok": true, "snooze_enabled": false, )", hours,
+         R"(}, "dnd.endSnooze": {"ok": true, "snooze_enabled": false, )", hours, "}}"}
+    );
+    Env e(true, false, {}, answers.c_str());
+    REQUIRE(e.connect());
+    const auto me = [&]() -> const model::User & { return e.store.user(e.store.me); };
+    REQUIRE(pumpUntil([&] { return me().dnd; }, 3000));
+    e.be->setStatusAndPause("bus", "Commuting", base::nowSecs() + 3600, true, {}, {});
+    REQUIRE(pumpUntil([&] { return count("dnd.setSnooze") == 1; }));
+    e.be->setStatusAndPause({}, {}, 0, false, {}, {});
+    REQUIRE(pumpUntil([&] { return count("dnd.endSnooze") == 1; }));
+    pumpFor(100);
+    CHECK(me().dnd);
+    CHECK(count("dnd.endDnd") == 0);
+    e.be->snooze(0, {});
+    REQUIRE(pumpUntil([&] { return count("dnd.endDnd") == 1; }));
+    CHECK(pumpUntil([&] { return !me().dnd; }, 1000));
+}
+
+TEST("slack status: a pause made with /dnd is not ended with the status") {
+    if (!haveServer())
+        return;
+    Env e(true, false);
+    REQUIRE(e.connect());
+    e.be->setStatusAndPause("bus", "Commuting", base::nowSecs() + 3600, true, {}, {});
+    REQUIRE(pumpUntil([&] { return count("dnd.setSnooze") == 1; }));
+    e.be->runLocalCommand(e.conv("C1"), 0, "dnd", "2h");
+    REQUIRE(pumpUntil([&] { return count("dnd.setSnooze") == 2; }));
+    e.be->runLocalCommand(e.conv("C1"), 0, "status", "clear");
+    REQUIRE(pumpUntil([&] { return count("users.profile.set") == 2; }));
+    pumpFor(200);
+    CHECK(count("dnd.endSnooze") == 0);
+}
+
+TEST("slack status: my pause ends on time, not at the next poll") {
+    if (!haveServer())
+        return;
+    Env e(true, false);
+    REQUIRE(e.connect());
+    REQUIRE(rtmLive(e));
+    const auto me = [&]() -> const model::User & { return e.store.user(e.store.me); };
+    REQUIRE(rtmPush(str::concat(
+        {R"({"type":"dnd_updated","user":"UME","dnd_status":{"dnd_enabled":false,
+            "snooze_enabled":true,"snooze_endtime":)", str::number(base::nowSecs() + 2), "}}"}
+    )));
+    REQUIRE(pumpUntil([&] { return me().dnd; }, 1000));
+    // The answers go on claiming it: only the clock can end it.
+    CHECK(pumpUntil([&] { return !me().dnd; }, 2800));
+}
+
+TEST("slack status: the first lookup of a person keeps the presence that beat it") {
+    if (!haveServer())
+        return;
+    Env e(true, false);
+    REQUIRE(e.connect());
+    REQUIRE(rtmLive(e));
+    set(R"({"conversations.info?channel=D9": {"ok": true, "channel": {"id": "D9", "is_im": true,
+          "user": "UNEWDM", "latest": {"ts": "1800000000.000300"}}},
+        "users.info?user=UNEWDM": {"ok": true, "user": {"id": "UNEWDM", "name": "new",
+          "profile": {"real_name": "New Hire"}}, "__delay": 0.5}})");
+    REQUIRE(rtmPush(
+        R"({"type":"message","channel":"D9","user":"UNEWDM","text":"hi","ts":"1800000000.000300"})"
+    ));
+    REQUIRE(pumpUntil([&] { return e.conv("D9") != kNoConv; }));
+    e.be->resolveUser(e.store.findUser("UNEWDM"));
+    REQUIRE(pumpUntil([&] { return count("users.info") == 1; }));
+    REQUIRE(rtmPush(R"({"type":"presence_change","user":"UNEWDM","presence":"active"})"));
+    REQUIRE(pumpUntil([&] { return e.store.user(e.store.findUser("UNEWDM")).active; }, 400));
+    REQUIRE(pumpUntil([&] {
+        return e.store.user(e.store.findUser("UNEWDM")).realName == "New Hire";
+    }, 3000));
+    CHECK(e.store.user(e.store.findUser("UNEWDM")).active);
+}
+
+TEST("slack status: presets with Slack's canonical text and expiry names") {
+    json::Document doc;
+    REQUIRE(doc.parse(
+        std::string_view(
+            R"({"custom_status_presets":[[":calendar:","In a meeting","In a meeting","one_hour"],
+                [":bus:","Commuting","Commuting","thirty_minutes"],
+                [":house:","WFH","WFH","all_day"],[":palm_tree:","Off","Off","no_expiration"]]})"
+        ),
+        nullptr
+    ));
+    const auto p = slack::mapjson::parseStatusPresets(doc.root());
+    REQUIRE(p.size() == 4);
+    CHECK(p[0].durationSecs == 3600);
+    CHECK(p[1].durationSecs == 1800);
+    CHECK(p[2].durationSecs == 86400);
+    CHECK(p[3].durationSecs == 0);
+}
+
 TEST("dm zero events: same-domain confirmation, stale-positive suppression, and incoming arrival during reconcile") {
     if (!haveServer())
         return;

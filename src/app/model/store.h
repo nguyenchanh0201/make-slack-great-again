@@ -80,6 +80,10 @@ public:
     std::string workspaceUrl; // "https://lumen.slack.com/"; may be empty
     UserRef     me             = kNoUser;
     bool        workspaceMuted = false; // no notifications from this workspace
+    // The end of the notification pause my status started (epoch secs; 0:
+    // none). shortcut: forgotten at quit, persist it if clearing a status
+    // after a restart must end the pause too.
+    int64_t     statusPauseUntil = 0;
 
     // Web links, as Slack's "Copy link" makes them (base: workspaceUrl, else
     // slack.com). A reply's link names its thread so it opens there.
@@ -108,6 +112,9 @@ public:
     // The same after changing only user u in place: only u is re-hashed
     // (see userRevision).
     void        usersChanged(UserRef u);
+    // Clears any user status whose statusExpiration <= nowSecs (when > 0)
+    // and emits Users if any changed.
+    bool        expireStatuses(int64_t nowSecs);
     // What a Users change changed, for observers that only care about part
     // of it. Each counter only grows; every Users emit refreshes them first.
     //   profileRevision: any user's profile (all but presence/DND) changed

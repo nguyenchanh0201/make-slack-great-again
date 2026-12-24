@@ -2,6 +2,7 @@
 
 #include "base/i18n.h"
 #include "base/str.h"
+#include "base/time.h"
 #include "base/utf8.h"
 #include "gfx/icons_generated.h"
 #include "screens/common/user_search.h"
@@ -297,7 +298,27 @@ ConvHeader::ConvHeader(screens::Context &ctx, Avatars &avatars) : _ctx(ctx), _av
     };
     _title = add<Label>("", Font::HeaderTitle);
     _title->setMaxLines(1);
-    _title->style().flex(1).shrink = 1;
+    _title->style().shrink = 1;
+    _statusRow             = add<Clickable>();
+    _statusRow->setLook({C::None, C::None, C::None, C::None, 0});
+    _statusRow->setCursor(plat::Cursor::Arrow);
+    _statusRow->setFocusable(false);
+    // A long status is cut before the name (its tooltip has it all).
+    _statusRow->style().row().items(Align::Center).spacing(4).shrink = 2;
+    _statusRow->style().maxW = 240;
+    _statusGlyph = _statusRow->add<Label>("", Font::Body);
+    _statusGlyph->style().noShrink();
+    _statusGlyph->setHitTransparent(true);
+    _statusImg = _statusRow->add<Image>();
+    _statusImg->style().size(15, 15).noShrink();
+    _statusImg->setFit(Image::Fit::Contain);
+    _statusImg->setHitTransparent(true);
+    _statusText = _statusRow->add<Label>("", Font::Small, C::TextMuted);
+    _statusText->setMaxLines(1);
+    _statusText->style().shrink = 1;
+    _statusText->setHitTransparent(true);
+    _statusRow->setVisible(false);
+    add<View>()->style().flex(1);
     auto *members                  = add<MembersButton>();
     members->style().margins(0, 0, 2, 0);
     members->onClick = [this, members] { openMembers(members->windowRect()); };
@@ -395,7 +416,32 @@ void ConvHeader::refresh() {
                         : std::string()
         );
         _avatar->setCursor(plat::Cursor::Arrow);
+        const int64_t nowSecs = base::nowSecs();
+        if (u.hasActiveStatus(nowSecs)) {
+            const model::Store::EmojiGlyph g =
+                u.statusEmoji.empty() ? model::Store::EmojiGlyph{} : st.emojiFor(u.statusEmoji);
+            const bool hasUni = !g.unicode.empty(), hasImg = !hasUni && !g.image.empty();
+            _statusGlyph->setVisible(hasUni);
+            _statusGlyph->setText(g.unicode);
+            _statusImg->setVisible(hasImg);
+            if (hasImg)
+                _statusImg->setBitmap(_avatars.get(g.image, 30));
+            _statusText->setVisible(!u.statusText.empty());
+            _statusText->setText(u.statusText);
+            std::string tip =
+                u.statusText.empty() ? str::concat({":", u.statusEmoji, ":"}) : u.statusText;
+            if (u.statusExpiration > nowSecs)
+                tip += str::concat(
+                    {" \xC2\xB7 ",
+                     i18n::arg(tr("Clears %1"), base::formatDateTime(u.statusExpiration))}
+                );
+            _statusRow->setTooltip(std::move(tip));
+            _statusRow->setVisible(hasUni || hasImg || !u.statusText.empty());
+        } else {
+            _statusRow->setVisible(false);
+        }
     } else if (c.kind == ConvKind::Group) {
+        _statusRow->setVisible(false);
         // conversations.list leaves a renamed group DM's members out: ask once
         // (the backend files them into the conversation, which repaints this).
         if (caps.memberList && c.members.empty() && _membersAsked.insert(c.id).second)
@@ -411,6 +457,7 @@ void ConvHeader::refresh() {
         _avatar->setTooltip({});
         _avatar->setCursor(caps.memberList ? plat::Cursor::Hand : plat::Cursor::Arrow);
     } else {
+        _statusRow->setVisible(false);
         _avatar->clear();
     }
     invalidateLayout();

@@ -225,6 +225,19 @@ const AiProvider *Settings::provider(std::string_view id) const {
     return const_cast<Settings *>(this)->provider(id);
 }
 
+void Settings::recordRecentStatus(
+    const std::string &emoji, const std::string &text, int64_t durationSecs
+) {
+    if (emoji.empty() && text.empty())
+        return;
+    std::erase_if(recentStatuses, [&](const RecentStatus &r) {
+        return r.emoji == emoji && r.text == text;
+    });
+    recentStatuses.insert(recentStatuses.begin(), {emoji, text, durationSecs});
+    if (recentStatuses.size() > 5)
+        recentStatuses.resize(5);
+}
+
 std::string Settings::effectiveAiLanguage() const {
     if (!aiLanguage.empty())
         return aiLanguage;
@@ -305,6 +318,11 @@ void fromJson(const json::Value r, Settings &s) {
             s.claudeTeammateDirs.emplace_back(
                 std::string(e["role"].str()), std::string(e["dir"].str())
             );
+    for (const json::Value e : r["recentStatuses"]) {
+        std::string em(e["emoji"].str()), txt(e["text"].str());
+        if ((!em.empty() || !txt.empty()) && s.recentStatuses.size() < 5)
+            s.recentStatuses.push_back({std::move(em), std::move(txt), e["durationSecs"].integer()});
+    }
 
     for (const json::Value p : r["ai"]) {
         AiProvider a;
@@ -408,6 +426,19 @@ std::string Settings::toFile() const {
         w.key("claudeTeammateDirs").beginArray();
         for (const auto &[role, dir] : claudeTeammateDirs)
             w.beginObject().key("role").value(role).key("dir").value(dir).endObject();
+        w.endArray();
+    }
+    if (!recentStatuses.empty()) {
+        w.key("recentStatuses").beginArray();
+        for (const RecentStatus &rs : recentStatuses)
+            w.beginObject()
+                .key("emoji")
+                .value(rs.emoji)
+                .key("text")
+                .value(rs.text)
+                .key("durationSecs")
+                .value(rs.durationSecs)
+                .endObject();
         w.endArray();
     }
     // A removed provider's key goes from the store too (LlmTokenStore::clear).

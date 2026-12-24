@@ -1254,7 +1254,8 @@ TEST("slack read: names follow the user's Slack override, the local choice wins"
     Env e;
     set(kMeg);
     set(R"({"users.prefs.get": {"ok": true, "prefs": {"display_real_names_override": -1}},
-            "team.prefs.get": {"ok": true, "prefs": {"display_real_names": true}}})");
+            "team.prefs.get": {"ok": true, "prefs": {"display_real_names": true,
+              "custom_status_presets": [[":bus:", "Commuting", "Commuting", "one_hour"]]}}})");
     REQUIRE(e.connect());
     REQUIRE(pumpUntil([&] { return !e.store.realNames(); }, 3000));
     CHECK_STR(e.user("UMEG").displayName, "Meg");
@@ -1262,7 +1263,9 @@ TEST("slack read: names follow the user's Slack override, the local choice wins"
     CHECK_STR(e.user("UJONAS").displayName, "Jonas");
     CHECK_STR(e.store.displayName(e.conv("D1")), "Mira Okafor");
     CHECK(Log().count("users.prefs.get") == 1);
-    CHECK(Log().count("team.prefs.get") == 0); // the override decided
+    // The workspace's are asked too, for its status presets; the override wins.
+    REQUIRE(pumpUntil([&] { return !e.be->statusPresets().empty(); }, 3000));
+    CHECK(!e.store.realNames());
     // Settings → Names over Slack's, both ways, at once.
     e.be->setNamesMode(model::Backend::NamesMode::Full);
     CHECK(e.store.realNames());
@@ -1291,13 +1294,12 @@ TEST("slack read: an override of 0 follows the workspace default (team.prefs.get
         REQUIRE(pumpUntil([&] { return e.store.realNames() == teamReal; }, 3000));
         CHECK_STR(e.user("UMEG").displayName, teamReal ? "Meg Ryan" : "Meg");
     }
-    // No pref in the answer (an old server): full names, nothing more asked.
+    // No pref in the answer (an old server): full names.
     Env e;
     set(kMeg);
     REQUIRE(e.connect());
     REQUIRE(pumpUntil([&] { return Log().count("users.prefs.get") == 1; }, 3000));
     pumpUntil([] { return false; }, 200);
-    CHECK(Log().count("team.prefs.get") == 0);
     CHECK(e.store.realNames());
     CHECK_STR(e.user("UMEG").displayName, "Meg Ryan");
 }
@@ -1317,10 +1319,11 @@ TEST("slack read: Grid takes the workspace default from client.userBoot") {
             "team.prefs.get": {"ok": true, "prefs": {"display_real_names": true}}})");
     REQUIRE(e.connect());
     REQUIRE(pumpUntil([&] { return Log().count("users.prefs.get") == 1; }, 3000));
+    // Asked for the status presets userBoot lacks; its Names default stays.
+    REQUIRE(pumpUntil([&] { return Log().count("team.prefs.get") == 1; }, 3000));
     pumpUntil([] { return false; }, 300);
     CHECK(!e.store.realNames());
     CHECK_STR(e.user("UMEG").displayName, "Meg");
-    CHECK(Log().count("team.prefs.get") == 0); // userBoot had it
 }
 
 TEST("slack read: app keys never ask for the Names prefs; a local choice still applies") {

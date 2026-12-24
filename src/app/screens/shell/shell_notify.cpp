@@ -222,7 +222,7 @@ bool Shell::messageNotifyEligible(
     model::Backend &be = backendFor(st);
     if (model::tsSecs(ts) < be.nowSecs() - kMaxNotifyAgeSecs)
         return false; // too old: a backfill, not news
-    if (!_settings.notifications || st.workspaceMuted)
+    if (!_settings.notifications || st.workspaceMuted || st.user(st.me).dnd)
         return false;
     // On screen: this workspace, this conversation, the window focused.
     if (&st == &_ctx.store() && _signedIn && reading() && conv == _current)
@@ -364,7 +364,7 @@ void Shell::huddleChanged(model::Store &st, const std::string &key, ConvRef conv
     if (_notifiedHuddles.count(tag))
         return;
     model::Backend &be = backendFor(st);
-    if (!_settings.notifications || !_settings.notifyHuddles || st.workspaceMuted ||
+    if (!_settings.notifications || !_settings.notifyHuddles || st.workspaceMuted || st.user(st.me).dnd ||
         !be.capabilities().huddles)
         return;
     const model::NotifyLevel level = effectiveLevel(c);

@@ -1,8 +1,10 @@
 #include "app/model/backend.h"
 
 #include "base/str.h"
+#include "base/time.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace model {
 
@@ -18,6 +20,42 @@ void Backend::setNotifyLevel(ConvRef, NotifyLevel) {}
 void Backend::leave(ConvRef) {}
 
 void Backend::reopen(ConvRef) {}
+
+void Backend::pauseFor(int minutes, int64_t statusUntil, Done done) {
+    const uint64_t gen = ++_pauseGen;
+    const int64_t  was = std::exchange(_store.statusPauseUntil, statusUntil);
+    setDnd(minutes, [this, gen, was, done = std::move(done)](bool ok, const std::string &err) {
+        if (!ok && gen == _pauseGen)
+            _store.statusPauseUntil = was;
+        if (done)
+            done(ok, err);
+    });
+}
+
+void Backend::setStatusAndPause(
+    std::string emoji, std::string text, int64_t expiry, bool pause, Done done, Done pauseDone
+) {
+    setStatus(
+        std::move(emoji),
+        std::move(text),
+        expiry,
+        [this, expiry, pause, done = std::move(done), pauseDone = std::move(pauseDone)](
+            bool ok, const std::string &err
+        ) {
+            const int64_t now = base::nowSecs();
+            if (ok && pause && expiry > now)
+                pauseFor(int((expiry - now + 59) / 60), expiry, pauseDone);
+            else if (ok && _store.statusPauseUntil > now)
+                pauseFor(0, 0, pauseDone);
+            if (done)
+                done(ok, err);
+        }
+    );
+}
+
+void Backend::snooze(int minutes, Done done) {
+    pauseFor(minutes, 0, std::move(done));
+}
 
 void Backend::openDm(UserRef, std::function<void(ConvRef)> done) {
     if (done)
