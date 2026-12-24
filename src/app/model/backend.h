@@ -437,6 +437,27 @@ public:
     virtual void         setStatus(std::string emoji, std::string text, int64_t expiry, Done done) {
         (void)emoji, (void)text, (void)expiry, (void)done;
     }
+    struct StatusPreset {
+        std::string emoji; // shortcode without colons
+        std::string text;
+        int64_t     durationSecs = 0; // 0 = don't clear
+    };
+    virtual std::vector<StatusPreset> statusPresets() const { return {}; }
+    // Pauses my notifications for that many minutes; 0 ends that pause.
+    virtual void setDnd(int minutes, Done done) {
+        (void)minutes;
+        if (done)
+            done(false, "not supported");
+    }
+    // setStatus, and once it is set: with `pause`, my notifications paused
+    // until its expiry; else the pause an earlier status started ends with
+    // it (Store::statusPauseUntil). pauseDone: only when a pause was changed.
+    virtual void setStatusAndPause(
+        std::string emoji, std::string text, int64_t expiry, bool pause, Done done, Done pauseDone
+    );
+    // setDnd asked for by itself: the pause is no status's from then on.
+    // 0 resumes whatever holds them back, a schedule's quiet hours too.
+    virtual void snooze(int minutes, Done done);
     // My profile (the footer's "Manage profile"): what users.profile.get
     // returns, a change of it, and a new photo (a local image path).
     struct MyProfile {
@@ -814,6 +835,14 @@ public:
     virtual int64_t nowSecs() const { return base::nowSecs(); }
 
     Store &store() { return _store; }
+
+private:
+    // Sends setDnd and says until when the pause is a status's; a refusal
+    // puts that back, unless a later call moved it.
+    void     pauseFor(int minutes, int64_t statusUntil, Done done);
+    uint64_t _pauseGen = 0;
+
+public:
 
     // Something the user should hear about that no call is waiting for (a
     // queued message Claude Code never took): the shell's error banner.

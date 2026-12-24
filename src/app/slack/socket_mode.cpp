@@ -308,9 +308,7 @@ void SocketMode::onText(std::string text) {
         if (_otherConnections > 0)
             maybeNotifyContention();
         // A later hello: re-established after a gap Slack won't replay.
-        if (_hadHello)
-            notifySinks(kReconnected, env, 0);
-        _hadHello = true;
+        notifySinks(std::exchange(_hadHello, true) ? kReconnected : kConnected, env, 0);
         return;
     }
 
@@ -364,6 +362,9 @@ void SocketMode::notifySinks(Notice what, const json::Value &payload, int others
             if (what == kEvent && s.sink.event) {
                 auto fn = s.sink.event;
                 fn(payload);
+            } else if (what == kConnected && s.sink.connected) {
+                auto fn = s.sink.connected;
+                fn();
             } else if (what == kReconnected && s.sink.reconnected) {
                 auto fn = s.sink.reconnected;
                 fn();

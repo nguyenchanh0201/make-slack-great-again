@@ -33,6 +33,7 @@ enum class Id : uint8_t {
     SearchMessages,
     QuickSwitch,
     OpenSettings,
+    SetStatus,
     // ── Composer scope ──────────────────────────────────────────────────────
     Bold,
     Italic,

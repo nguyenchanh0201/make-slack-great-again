@@ -777,3 +777,32 @@ TEST("backend: calls a service lacks default to nothing") {
     b.userTyping(0, 0);
     CHECK(s.conversationCount() == 0);
 }
+
+TEST("store: User::hasActiveStatus and Store::expireStatuses") {
+    Fixture f;
+    User   &mira         = f.s.user(f.mira);
+    mira.statusEmoji     = "calendar";
+    mira.statusText      = "In a meeting";
+    mira.statusExpiration = 1000;
+    CHECK(mira.hasActiveStatus(999));
+    CHECK_FALSE(mira.hasActiveStatus(1000));
+    CHECK_FALSE(mira.hasActiveStatus(1001));
+
+    User &other          = f.s.user(f.me);
+    other.statusEmoji    = "palm_tree";
+    other.statusText     = "Vacationing";
+    other.statusExpiration = 0; // never expires
+    CHECK(other.hasActiveStatus(999999));
+
+    const uint64_t rev0 = f.s.profileRevision();
+    CHECK_FALSE(f.s.expireStatuses(999));
+    CHECK(f.s.profileRevision() == rev0);
+
+    CHECK(f.s.expireStatuses(1000));
+    CHECK(f.s.profileRevision() > rev0);
+    CHECK(mira.statusEmoji.empty());
+    CHECK(mira.statusText.empty());
+    CHECK(mira.statusExpiration == 0);
+    CHECK_STR(other.statusEmoji, "palm_tree");
+    CHECK_STR(other.statusText, "Vacationing");
+}

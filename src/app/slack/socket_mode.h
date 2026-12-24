@@ -63,6 +63,7 @@ public:
     struct Sink {
         // An events_api envelope's payload: team_id, authorizations, event…
         std::function<void(const json::Value &payload)> event;
+        std::function<void()>                           connected; // the first hello
         std::function<void()>                           reconnected;
         std::function<void(int otherConnections)>       contended;
     };
@@ -102,7 +103,7 @@ private:
     void onOpen(net::WebSocket *sock);
     void onClosed(net::WebSocket *sock, int code);
     void onText(std::string text);
-    enum Notice : uint8_t { kEvent, kReconnected, kContended };
+    enum Notice : uint8_t { kEvent, kConnected, kReconnected, kContended };
     void notifySinks(Notice what, const json::Value &payload, int others);
     void noteBareClose();
     void maybeNotifyContention();

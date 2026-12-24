@@ -57,6 +57,11 @@ public:
     // Real input: WhileUsing re-arms the idle clock and brings an idle link
     // back; both holding modes send a (throttled) tickle.
     void noteActivity();
+    // Subscribe to live presence_change events for these user IDs (deduped),
+    // at most kMaxSubscribed: each frame replaces the whole subscription, and
+    // Slack advises no more than 500 in one.
+    static constexpr size_t kMaxSubscribed = 500;
+    void subscribePresence(std::vector<std::string> userIds);
 
     std::function<void(Link)>                     onStateChanged;
     // Every frame but hello/pong/error/reconnect_url: the event stream.
@@ -94,6 +99,7 @@ private:
     void onText(const std::string &text);
     void sendPing();
     void sendTickle(bool force);
+    void sendPresenceSub();
     void onIdle();
     void armIdle();
     void setState(Link s);
@@ -118,6 +124,7 @@ private:
     int                             _reconnectMs    = 0;
     int64_t                         _connectedSince = 0; // monotonic ms; 0 = down
     int                             _pingId = 0, _awaitingPongs = 0;
+    std::vector<std::string>        _subscribedIds;
     int64_t                         _lastTickle = 0;
     uint64_t                        _pingTimer = 0, _tickleTimer = 0, _idleTimer = 0;
     uint64_t                        _reconnectTimer = 0;

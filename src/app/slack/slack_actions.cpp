@@ -1759,9 +1759,11 @@ void SlackBackend::setStatus(std::string emoji, std::string text, int64_t expiry
         .endObject();
     _write->setProfile(
         p,
-        [emoji = std::move(emoji), text = std::move(text)](model::User &u) {
-            u.statusEmoji = emoji;
-            u.statusText  = text;
+        [this, emoji = std::move(emoji), text = std::move(text), expiry](model::User &u) {
+            u.statusEmoji      = emoji;
+            u.statusText       = text;
+            u.statusExpiration = expiry;
+            noteStatus(u.id);
         },
         std::move(done)
     );
@@ -2257,10 +2259,20 @@ model::Backend::LocalResult SlackBackend::runLocalCommand(
                 text  = std::string(str::trim(std::string_view(a).substr(end + 1)));
             }
         }
-        setStatus(emoji, text, 0, [failed](bool ok, const std::string &err) {
-            if (!ok)
-                failed(withReauthHint(i18n::arg(i18n::tr("Could not set status: %1"), err), err));
-        });
+        const auto report = [failed](const char *what) {
+            return [failed, what](bool ok, const std::string &err) {
+                if (!ok)
+                    failed(withReauthHint(i18n::arg(i18n::tr(what), err), err));
+            };
+        };
+        setStatusAndPause(
+            emoji,
+            text,
+            0,
+            false,
+            report(N_("Could not set status: %1")),
+            report(N_("Could not update notifications: %1"))
+        );
     } else if (cmd == "dnd") {
         const int minutes = parseDndMinutes(args);
         if (minutes < 0) {
@@ -2269,7 +2281,7 @@ model::Backend::LocalResult SlackBackend::runLocalCommand(
             );
             return r;
         }
-        setDndSnooze(minutes, [failed](bool ok, const std::string &err) {
+        snooze(minutes, [failed](bool ok, const std::string &err) {
             if (!ok)
                 failed(withReauthHint(
                     i18n::arg(i18n::tr("Could not update notifications: %1"), err), err
@@ -2296,21 +2308,58 @@ model::Backend::LocalResult SlackBackend::runLocalCommand(
     return r;
 }
 
-// dnd.setSnooze for a number of minutes, dnd.endSnooze
-// for 0; my User shows it at once (the dnd_updated_user echo agrees).
-void SlackBackend::setDndSnooze(int minutes, Done done) {
+// dnd.setSnooze for a number of minutes, dnd.endSnooze for 0; my User shows
+// it at once (the dnd_updated echo agrees).
+void SlackBackend::setDnd(int minutes, Done done) {
     api(
         minutes > 0 ? "dnd.setSnooze" : "dnd.endSnooze",
         minutes > 0 ? net::formEncode({{"num_minutes", str::number(int64_t(minutes))}})
                     : std::string(),
-        [this, minutes](const json::Document &) {
-            if (_store.me != model::kNoUser) {
-                _store.user(_store.me).dnd = minutes > 0;
-                _store.usersChanged(_store.me);
+        [this, minutes](const json::Document &doc) {
+            if (minutes <= 0) { // answers what is left: the schedule's quiet hours
+                applySelfDnd(doc.root());
+                return;
             }
+            if (_store.me == model::kNoUser)
+                return;
+            _selfDndStamp              = _nextDispatchId;
+            _selfDndUntil              = base::nowSecs() + int64_t(minutes) * 60;
+            _store.user(_store.me).dnd = true;
+            _store.usersChanged(_store.me);
         },
         std::move(done)
     );
+}
+
+void SlackBackend::snooze(int minutes, Done done) {
+    if (minutes > 0) {
+        Backend::snooze(minutes, std::move(done));
+        return;
+    }
+    Backend::snooze(0, [this, done = std::move(done)](bool ok, const std::string &err) {
+        // Only a schedule's quiet hours hold them back (still, or all along).
+        const bool scheduled = ok ? _store.user(_store.me).dnd : err == "snooze_not_active";
+        if (!scheduled) {
+            if (done)
+                done(ok, err);
+            return;
+        }
+        api("dnd.endDnd", {}, [this](const json::Document &) { applySelfDnd({}); }, done);
+    });
+}
+
+void SlackBackend::applySelfDnd(const json::Value &d) {
+    _selfDndStamp = _nextDispatchId;
+    if (_store.me == model::kNoUser)
+        return;
+    const bool dnd = mapjson::dndActive(d);
+    _selfDndUntil  = !dnd ? 0
+                     : d["snooze_enabled"].boolean() ? d["snooze_endtime"].integer()
+                                                     : d["next_dnd_end_ts"].integer();
+    if (_store.user(_store.me).dnd == dnd)
+        return;
+    _store.user(_store.me).dnd = dnd;
+    _store.usersChanged(_store.me);
 }
 
 // ── Bot buttons (slack-bot-button-press.md) ─────────────────────────────────

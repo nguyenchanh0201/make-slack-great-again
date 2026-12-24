@@ -1,9 +1,12 @@
 #include "screens/shell/sidebar_footer.h"
 
 #include "base/i18n.h"
+#include "base/str.h"
+#include "base/time.h"
 #include "gfx/icons_generated.h"
 #include "screens/shell/nav_chrome.h"
 #include "screens/shell/shell_text.h"
+#include "screens/shell/shortcuts.h"
 #include "screens/shell/sidebar.h"
 
 #include <algorithm>
@@ -239,6 +242,21 @@ SidebarFooter::SidebarFooter(Sidebar &, screens::Context &ctx, Avatars &avatars)
     _avatar->setPlaceholder(C::PresenceAway);
     _avatar->setHitTransparent(true);
     _avatarBtn->onClick = [this] { showAvatarMenu(); };
+    _statusBtn          = add<Clickable>();
+    _statusBtn->style().size(24, 24).margins(6, 0, 0, 8).stack().items(Align::Center).noShrink();
+    _statusBtn->setLook({C::None, C::SidebarHover, C::SidebarHover, C::None, 6});
+    _statusBtn->setRole(Role::Button);
+    _statusGlyph = _statusBtn->add<Label>("", Font::Title);
+    _statusGlyph->setHitTransparent(true);
+    _statusImg = _statusBtn->add<Image>();
+    _statusImg->style().size(16, 16);
+    _statusImg->setFit(Image::Fit::Contain);
+    _statusImg->setHitTransparent(true);
+    _statusBtn->onClick = [this] {
+        if (onManageStatus)
+            onManageStatus();
+    };
+    _statusBtn->setVisible(false);
     add<View>()->style().flex(1);
     // Left of the toggle (kTaskGap apart; refresh()), at the right edge
     // without one.
@@ -357,6 +375,26 @@ void SidebarFooter::refresh() {
         C::Sidebar
     );
     _avatarBtn->setTooltip(caps.selfStatus ? tr("Profile & status") : tr("Profile"));
+    const int64_t nowSecs = base::nowSecs();
+    if (caps.selfStatus && me.hasActiveStatus(nowSecs) && !me.statusEmoji.empty()) {
+        const model::Store::EmojiGlyph g = store.emojiFor(me.statusEmoji);
+        const bool hasUni = !g.unicode.empty(), hasImg = !hasUni && !g.image.empty();
+        _statusBtn->setVisible(hasUni || hasImg);
+        _statusGlyph->setVisible(hasUni);
+        _statusGlyph->setText(g.unicode);
+        _statusImg->setVisible(hasImg);
+        if (hasImg)
+            _statusImg->setBitmap(_avatars.get(g.image, 32));
+        std::string tip =
+            me.statusText.empty() ? str::concat({":", me.statusEmoji, ":"}) : me.statusText;
+        if (me.statusExpiration > nowSecs)
+            tip += str::concat(
+                {" \xC2\xB7 ", i18n::arg(tr("Clears %1"), base::formatDateTime(me.statusExpiration))}
+            );
+        _statusBtn->setTooltip(std::move(tip));
+    } else {
+        _statusBtn->setVisible(false);
+    }
     _toggle->setVisible(self);
     _zen->setVisible(!self && caps.zenMode);
     _tasks->style().margins(0, 0, self || caps.zenMode ? kTaskGap : 0, 0);
@@ -446,19 +484,84 @@ void SidebarFooter::showAvatarMenu() {
     Window *w = window();
     if (!w)
         return;
-    std::vector<MenuItem> items(1);
-    items[0].id      = 1;
-    items[0].label   = tr("Manage profile");
-    items[0].icon    = uint16_t(Icon::CircleUserRound);
-    items[0].enabled = bool(onManageProfile);
-    if (_ctx.backend.capabilities().selfStatus) {
+    const auto   &store   = _ctx.store();
+    const auto    caps    = _ctx.backend.capabilities();
+    const auto   &me      = store.user(store.me);
+    const int64_t nowSecs = base::nowSecs();
+    const bool    self    = caps.presence && !caps.zenMode;
+
+    std::vector<MenuItem> items;
+    if (store.me != model::kNoUser) {
+        std::string hdr(me.label());
+        if (me.hasActiveStatus(nowSecs)) {
+            const std::string uni =
+                me.statusEmoji.empty() ? std::string() : store.emojiFor(me.statusEmoji).unicode;
+            std::string st = uni;
+            if (!me.statusText.empty())
+                st = st.empty() ? me.statusText : str::concat({st, " ", me.statusText});
+            if (!st.empty())
+                hdr = str::concat({hdr, " \xE2\x80\x94 ", st});
+        } else if (self) {
+            const auto sp     = _ctx.backend.selfPresence();
+            const bool active = sp.loaded ? sp.active : me.active;
+            hdr = str::concat({hdr, " \xE2\x80\x94 ", active ? tr("Active") : tr("Away")});
+        }
+        items.push_back(MenuItem::headerItem(std::move(hdr)));
+    }
+    if (caps.selfStatus) {
         MenuItem st;
         st.id      = 2;
-        st.label   = tr("Manage status");
+        st.label   = tr("Update your status");
+        st.hint    = shortcuts::nativeKeys(shortcuts::Id::SetStatus);
         st.icon    = uint16_t(Icon::Smile);
         st.enabled = bool(onManageStatus);
         items.push_back(std::move(st));
+        if (me.hasActiveStatus(nowSecs)) {
+            MenuItem clr;
+            clr.id    = 4;
+            clr.label = tr("Clear status");
+            clr.icon  = uint16_t(Icon::X);
+            items.push_back(std::move(clr));
+        }
     }
+    if (self) {
+        MenuItem pres;
+        pres.id    = 5;
+        pres.label = _toggle->hidden() ? tr("Set yourself as active") : tr("Set yourself as away");
+        pres.icon =
+            uint16_t(_toggle->hidden() ? Icon::CircleUserRound : Icon::HatGlasses);
+        items.push_back(std::move(pres));
+    }
+    if (caps.selfStatus) {
+        MenuItem dnd;
+        dnd.label = me.dnd ? tr("Notifications paused") : tr("Pause notifications");
+        dnd.icon  = uint16_t(me.dnd ? Icon::BellOff : Icon::Bell);
+        if (me.dnd) {
+            MenuItem res;
+            res.id    = 10;
+            res.label = tr("Resume notifications");
+            dnd.sub.push_back(std::move(res));
+            dnd.sub.push_back(MenuItem::separatorItem());
+        }
+        auto addSnooze = [&](int id, const char *label) {
+            MenuItem s;
+            s.id    = id;
+            s.label = tr(label);
+            dnd.sub.push_back(std::move(s));
+        };
+        addSnooze(11, N_("For 30 minutes"));
+        addSnooze(12, N_("For 1 hour"));
+        addSnooze(13, N_("For 2 hours"));
+        addSnooze(14, N_("Until tomorrow"));
+        items.push_back(std::move(dnd));
+    }
+    addMenuSeparator(items);
+    MenuItem prof;
+    prof.id      = 1;
+    prof.label   = tr("Manage profile");
+    prof.icon    = uint16_t(Icon::CircleUserRound);
+    prof.enabled = bool(onManageProfile);
+    items.push_back(std::move(prof));
     // The rail on or off: ticked while it shows.
     addMenuSeparator(items);
     MenuItem rail;
@@ -475,6 +578,47 @@ void SidebarFooter::showAvatarMenu() {
         [this](int id) {
             if (id == 3) {
                 toggleRail();
+                return;
+            }
+            if (id == 4) {
+                _ctx.backend.setStatusAndPause(
+                    {},
+                    {},
+                    0,
+                    false,
+                    [onError = onError](bool ok, const std::string &err) {
+                        if (!ok && onError)
+                            onError(i18n::arg(tr("Could not clear status: %1"), err));
+                    },
+                    [onError = onError](bool ok, const std::string &err) {
+                        if (!ok && onError)
+                            onError(i18n::arg(tr("Could not update notifications: %1"), err));
+                    }
+                );
+                return;
+            }
+            if (id == 5) {
+                togglePresence();
+                return;
+            }
+            if (id >= 10 && id <= 14) {
+                int mins = 0;
+                if (id == 11)
+                    mins = 30;
+                else if (id == 12)
+                    mins = 60;
+                else if (id == 13)
+                    mins = 120;
+                else if (id == 14) {
+                    const int64_t now = base::nowSecs();
+                    const auto    t   = base::localTime(now);
+                    const int64_t tgt = base::fromLocal(t.year, t.month, t.day + 1, 9, 0, 0);
+                    mins              = std::max<int>(1, int((tgt - now + 59) / 60));
+                }
+                _ctx.backend.snooze(mins, [onError = onError](bool ok, const std::string &err) {
+                    if (!ok && onError)
+                        onError(i18n::arg(tr("Could not update notifications: %1"), err));
+                });
                 return;
             }
             auto &hook = id == 1 ? onManageProfile : onManageStatus;

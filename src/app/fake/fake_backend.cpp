@@ -484,13 +484,25 @@ void FakeBackend::setPresence(bool, Done done) {
     });
 }
 
-void FakeBackend::setStatus(std::string emoji, std::string text, int64_t, Done done) {
-    later(kReadLatencyMs, [this, emoji = std::move(emoji), text = std::move(text), done] {
+void FakeBackend::setStatus(std::string emoji, std::string text, int64_t expiry, Done done) {
+    later(kReadLatencyMs, [this, emoji = std::move(emoji), text = std::move(text), expiry, done] {
         if (_store.me != model::kNoUser) {
-            model::User &u = _store.user(_store.me);
-            u.statusEmoji  = emoji;
-            u.statusText   = text;
+            model::User &u     = _store.user(_store.me);
+            u.statusEmoji      = emoji;
+            u.statusText       = text;
+            u.statusExpiration = expiry;
             _store.usersChanged();
+        }
+        if (done)
+            done(true, {});
+    });
+}
+
+void FakeBackend::setDnd(int minutes, Done done) {
+    later(kReadLatencyMs, [this, minutes, done = std::move(done)] {
+        if (_store.me != model::kNoUser) {
+            _store.user(_store.me).dnd = minutes > 0;
+            _store.usersChanged(_store.me);
         }
         if (done)
             done(true, {});

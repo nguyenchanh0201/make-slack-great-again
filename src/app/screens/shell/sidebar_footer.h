@@ -56,6 +56,7 @@ public:
     void           togglePresence();
     bool           showsHidden() const; // the toggle's icon: hat-glasses
     ui::View      *avatarButton() const { return _avatarBtn; }
+    ui::Clickable *statusButton() const { return _statusBtn; }
     ui::Clickable *toggle() const; // the presence toggle
 
     // The background-task cog (hidden while no job runs) and its hover list
@@ -73,6 +74,9 @@ private:
     Avatars                &_avatars;
     ui::Clickable          *_avatarBtn    = nullptr;
     Avatar                 *_avatar       = nullptr;
+    ui::Clickable          *_statusBtn    = nullptr;
+    ui::Label              *_statusGlyph  = nullptr;
+    ui::Image              *_statusImg    = nullptr;
     PresenceToggle         *_toggle       = nullptr;
     GhostButton            *_zen          = nullptr;
     TaskSpinner            *_tasks        = nullptr;

@@ -18,11 +18,17 @@ namespace slack::mapjson {
 // USLACKBOT (Slackbot) / USLACK (the "Slack" workspace notifier): absent
 // from users.list, is_bot=false, no observable presence.
 bool                isSlackSystemUser(std::string_view id);
+std::string         statusEmoji(std::string_view e);
 // A users.list / users.info member. realName / profileName: real_name and
 // display_name (enterprise directories fill display_name with a login
 // slug); displayName as for full names (the Store re-resolves it); avatar:
 // profile.image_72.
 model::User         toUser(const json::Value &u);
+// Do Not Disturb right now, from a dnd.info / dnd.teamInfo entry or an
+// event's dnd_status: a snooze, or inside the schedule's hours (dnd_enabled
+// alone only says there is a schedule).
+bool                dndActive(const json::Value &d);
+std::vector<model::Backend::StatusPreset> parseStatusPresets(const json::Value &prefs);
 // Slack's "Names" preference. A user's display_real_names_override
 // (users.prefs.get, client.userBoot "prefs"): 1 full names, -1 display
 // names, 0 the workspace's default; kNoPref when absent. The workspace's

@@ -33,7 +33,9 @@ public:
     void      paint(gfx::Painter &p) override;
     bool      onEvent(ui::Event &e) override;
     void      styleChanged() override;
-    bool      showsBitmap(const gfx::Bitmap *b) const override { return _avatar.get() == b; }
+    bool      showsBitmap(const gfx::Bitmap *b) const override {
+        return _avatar.get() == b || _statusImg.get() == b;
+    }
 
     // Geometry (tests): the button and the email row, local coordinates.
     ui::RectF messageButton() const;
@@ -45,9 +47,11 @@ private:
     void refreshEmail();
 
     screens::Context                  &_ctx;
+    Avatars                           &_avatars;
     ProfileCards                      &_owner;
     model::UserRef                     _user;
     std::shared_ptr<const gfx::Bitmap> _avatar;
+    std::shared_ptr<const gfx::Bitmap> _statusImg;
     std::unique_ptr<text::Layout>      _initialLayout; // the placeholder letter
     std::unique_ptr<text::Layout>      _role, _name, _status, _title, _email, _clock, _btn;
     float         _headerH = 0, _bodyH = 0, _emailH = 0, _clockH = 0, _cardH = 0;

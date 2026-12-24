@@ -112,7 +112,13 @@ public:
     bool         holdsPresenceLink() const override;
     void         noteUserActivity() override;
     void         setWindowVisible(bool visible) override;
-    void         setStatus(std::string emoji, std::string text, int64_t expiry, Done d) override;
+    void                      setStatus(std::string emoji, std::string text, int64_t expiry, Done d) override;
+    std::vector<StatusPreset> statusPresets() const override;
+    void                      setDnd(int minutes, Done d) override;
+    void                      setStatusAndPause(
+        std::string emoji, std::string text, int64_t expiry, bool pause, Done d, Done pauseDone
+    ) override;
+    void snooze(int minutes, Done d) override;
     void         loadMyProfile(std::function<void(MyProfile)> done) override;
     void updateProfile(std::string name, std::string email, std::string phone, Done d) override;
     void setPhoto(std::string path, Done d) override;

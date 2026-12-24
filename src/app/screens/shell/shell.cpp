@@ -950,9 +950,10 @@ Shell::Shell(
     };
     _sidebar->setMenus(_menus.get());
     _sidebar->footer().onManageStatus = [this] {
-        StatusDialog::show(_win, _ctx)->onError = [this](const std::string &message) {
-            showError(message);
-        };
+        auto *d =
+            StatusDialog::show(_win, _ctx, &_avatars, &_settings, [this] { saveSettingsSoon(); });
+        d->onError = [this](const std::string &message) { showError(message); };
+        _statusDlg = d;
     };
     _sidebar->footer().onManageProfile = [this] { ProfileDialog::show(_win, _ctx, _avatars); };
     _sidebar->footer().onError         = [this](const std::string &message) { showError(message); };
@@ -1063,6 +1064,12 @@ Shell::Shell(
     // app-wide Shift+Del filter.
     using shortcuts::Id;
     shortcuts::install(win, Id::OpenSettings, [this] { openSettings(); });
+    shortcuts::install(win, Id::SetStatus, [this] {
+        if (!_signedIn || topDialog() || _settingsDlg)
+            return;
+        if (_ctx.backend.capabilities().selfStatus && _sidebar->footer().onManageStatus)
+            _sidebar->footer().onManageStatus();
+    });
     shortcuts::install(win, Id::NavBack, [this] { navigateHistory(true); });
     shortcuts::install(win, Id::NavForward, [this] { navigateHistory(false); });
     shortcuts::install(win, Id::CloseFrontmost, [this] { closeFrontmost(); });
@@ -2021,6 +2028,10 @@ void Shell::open(ConvRef conv) {
 
 void Shell::leaveWorkspace() {
     ++_jumpGen;
+    // Its Save would go to the next workspace.
+    if (Popup *d = _win.topPopup([this](const Popup &p) { return &p == _statusDlg; }))
+        _win.closePopup(d);
+    _statusDlg = nullptr;
     leaveTeammate();
     leavePages();
     if (_activityPage)

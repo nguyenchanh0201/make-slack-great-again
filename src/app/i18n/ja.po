@@ -3064,13 +3064,17 @@ msgstr "メッセージを検索"
 msgid "You appear away to others — no official Slack client is connected"
 msgstr "公式Slackクライアントが接続されていないため、他のメンバーには離席中と表示されます"
 
-#: src/app/screens/shell/header.cpp
+#: src/app/screens/shell/header.cpp src/app/screens/shell/sidebar_footer.cpp
 msgid "Active"
 msgstr "アクティブ"
 
-#: src/app/screens/shell/header.cpp
+#: src/app/screens/shell/header.cpp src/app/screens/shell/sidebar_footer.cpp
 msgid "Away"
 msgstr "離席中"
+
+#: src/app/screens/shell/header.cpp src/app/screens/shell/profile_card.cpp src/app/screens/shell/sidebar.cpp src/app/screens/shell/sidebar_footer.cpp src/app/screens/shell/status_dialog.cpp
+msgid "Clears %1"
+msgstr "%1 に解除"
 
 #: src/app/screens/shell/header.cpp src/app/screens/shell/unified_search.cpp
 msgid "Messages"
@@ -3445,6 +3449,10 @@ msgstr "ハドルを開始しました"
 msgid "You asked to be reminded about a message."
 msgstr "メッセージのリマインダーを設定していました。"
 
+#: src/app/screens/shell/shortcuts.cpp src/app/screens/shell/status_dialog.cpp
+msgid "Set a status"
+msgstr "ステータスを設定"
+
 #: src/app/screens/shell/shortcuts.cpp
 msgid "Jump to a conversation"
 msgstr "会話にジャンプ"
@@ -3619,16 +3627,64 @@ msgid " — sign in to this workspace again to grant the new permission"
 msgstr " — 新しい権限を付与するには、このワークスペースに再度サインインしてください"
 
 #: src/app/screens/shell/sidebar_footer.cpp
+msgid "Update your status"
+msgstr "ステータスを更新"
+
+#: src/app/screens/shell/sidebar_footer.cpp src/app/screens/shell/status_dialog.cpp
+msgid "Clear status"
+msgstr "ステータスをクリア"
+
+#: src/app/screens/shell/sidebar_footer.cpp
+msgid "Set yourself as active"
+msgstr "アクティブにする"
+
+#: src/app/screens/shell/sidebar_footer.cpp
+msgid "Set yourself as away"
+msgstr "離席中にする"
+
+#: src/app/screens/shell/sidebar_footer.cpp
+msgid "Notifications paused"
+msgstr "通知を一時停止中"
+
+#: src/app/screens/shell/sidebar_footer.cpp
+msgid "Pause notifications"
+msgstr "通知を一時停止"
+
+#: src/app/screens/shell/sidebar_footer.cpp
+msgid "Resume notifications"
+msgstr "通知を再開"
+
+#: src/app/screens/shell/sidebar_footer.cpp
+msgid "For 30 minutes"
+msgstr "30 分間"
+
+#: src/app/screens/shell/sidebar_footer.cpp
+msgid "For 1 hour"
+msgstr "1 時間"
+
+#: src/app/screens/shell/sidebar_footer.cpp
+msgid "For 2 hours"
+msgstr "2 時間"
+
+#: src/app/screens/shell/sidebar_footer.cpp
+msgid "Until tomorrow"
+msgstr "明日まで"
+
+#: src/app/screens/shell/sidebar_footer.cpp
 msgid "Manage profile"
 msgstr "プロフィールを管理"
 
 #: src/app/screens/shell/sidebar_footer.cpp
-msgid "Manage status"
-msgstr "ステータスを管理"
-
-#: src/app/screens/shell/sidebar_footer.cpp
 msgid "Show workspaces"
 msgstr "ワークスペースを表示"
+
+#: src/app/screens/shell/sidebar_footer.cpp
+msgid "Could not clear status: %1"
+msgstr "ステータスをクリアできませんでした: %1"
+
+#: src/app/screens/shell/sidebar_footer.cpp src/app/screens/shell/status_dialog.cpp src/app/slack/slack_actions.cpp
+msgid "Could not update notifications: %1"
+msgstr "通知設定を更新できませんでした: %1"
 
 #: src/app/screens/shell/signin_dialogs.cpp
 msgid "The Slack desktop app wasn't found on this computer."
@@ -3785,6 +3841,10 @@ msgid "This week"
 msgstr "今週"
 
 #: src/app/screens/shell/status_dialog.cpp
+msgid "Choose date and time…"
+msgstr "日時を選択…"
+
+#: src/app/screens/shell/status_dialog.cpp
 msgid "In a meeting"
 msgstr "会議中"
 
@@ -3805,16 +3865,24 @@ msgid "Working remotely"
 msgstr "リモート勤務"
 
 #: src/app/screens/shell/status_dialog.cpp
-msgid "Set a status"
-msgstr "ステータスを設定"
-
-#: src/app/screens/shell/status_dialog.cpp
 msgid "What's your status?"
 msgstr "ステータスは？"
 
 #: src/app/screens/shell/status_dialog.cpp
+msgid "Clear"
+msgstr "クリア"
+
+#: src/app/screens/shell/status_dialog.cpp
 msgid "Clear after"
 msgstr "クリアするタイミング"
+
+#: src/app/screens/shell/status_dialog.cpp
+msgid "Pause notifications while this status is set"
+msgstr "このステータスの設定中は通知を一時停止する"
+
+#: src/app/screens/shell/status_dialog.cpp src/app/screens/shell/unified_search.cpp
+msgid "Recent"
+msgstr "最近"
 
 #: src/app/screens/shell/status_dialog.cpp
 msgid "Suggestions"
@@ -3824,13 +3892,13 @@ msgstr "候補"
 msgid "For %1"
 msgstr "%1向け"
 
-#: src/app/screens/shell/status_dialog.cpp
-msgid "Clear status"
-msgstr "ステータスをクリア"
-
 #: src/app/screens/shell/status_dialog.cpp src/app/slack/slack_actions.cpp
 msgid "Could not set status: %1"
 msgstr "ステータスを設定できませんでした: %1"
+
+#: src/app/screens/shell/status_dialog.cpp
+msgid "Choose a date and time in the future."
+msgstr "未来の日時を選択してください。"
 
 #: src/app/screens/shell/status_dialog.cpp
 msgid "Change photo"
@@ -3965,10 +4033,6 @@ msgstr "%1が考え中（%2）…"
 #: src/app/screens/shell/typing_indicator.cpp
 msgid "%1 are thinking…"
 msgstr "%1が考え中…"
-
-#: src/app/screens/shell/unified_search.cpp
-msgid "Recent"
-msgstr "最近"
 
 #: src/app/screens/shell/unified_search.cpp
 msgid "%1 to move · %2 to switch workspace · %3 to open"
@@ -4173,10 +4237,6 @@ msgid "Usage: /dnd [duration, e.g. 30m or 2h] — or /dnd off to resume"
 msgstr "使い方: /dnd [時間。例: 30m、2h] — 解除は /dnd off"
 
 #: src/app/slack/slack_actions.cpp
-msgid "Could not update notifications: %1"
-msgstr "通知設定を更新できませんでした: %1"
-
-#: src/app/slack/slack_actions.cpp
 msgid "Command /%1 failed: %2"
 msgstr "コマンド /%1 が失敗しました: %2"
 
@@ -4220,6 +4280,9 @@ msgstr "ダウンロードに失敗しました: %1"
 #: src/app/update/updater.cpp
 msgid "Downloaded update is corrupt (checksum mismatch)."
 msgstr "ダウンロードした更新ファイルが破損しています（チェックサム不一致）。"
+
+#~ msgid "Manage status"
+#~ msgstr "ステータスを管理"
 
 #~ msgid "Show me as active while I use MSGA (away after 30 minutes without input)"
 #~ msgstr "MSGAを使用している間はアクティブと表示する（30分間入力がないと離席中）"

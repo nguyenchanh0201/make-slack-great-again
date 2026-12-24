@@ -6,23 +6,39 @@
 
 #include "screens/common/context.h"
 #include "screens/shell/avatars.h"
+#include "screens/shell/settings.h"
+#include "ui/datetime.h"
 #include "ui/ui.h"
 
 namespace shell {
 
 class StatusDialog : public ui::Dialog {
 public:
-    explicit StatusDialog(screens::Context &ctx);
-    static StatusDialog *show(ui::Window &w, screens::Context &ctx);
+    explicit StatusDialog(
+        screens::Context      &ctx,
+        Avatars               *avatars           = nullptr,
+        Settings              *settings          = nullptr,
+        std::function<void()>  onSettingsChanged = {}
+    );
+    static StatusDialog *show(
+        ui::Window            &w,
+        screens::Context      &ctx,
+        Avatars               *avatars           = nullptr,
+        Settings              *settings          = nullptr,
+        std::function<void()>  onSettingsChanged = {}
+    );
 
     void               setEmoji(std::string shortcode); // "" = the smiley placeholder
     const std::string &emoji() const { return _emoji; }
     ui::TextEdit      &text() const { return *_text; }
     ui::Dropdown      &clearAfter() const { return *_clearAfter; }
+    ui::DateTimeField &customDate() const { return *_customDate; }
+    ui::DateTimeField &customTime() const { return *_customTime; }
+    ui::CheckBox      &pauseNotifications() const { return *_pauseDnd; }
     void               applyPreset(int i); // a suggestion row
     void               save();
     void               clearStatus();
-    // The expiry "Clear after" picks, from `now` (epoch secs); 0 = never.
+    // The expiry "Clear after" picks, from `now` (epoch secs); 0 = never, -1 = invalid custom.
     int64_t            expiry(int64_t now) const;
     // A set or clear the service refused:
     // "Could not set status: …", with the re-sign-in hint a missing scope
@@ -30,16 +46,33 @@ public:
     std::function<void(const std::string &message)> onError;
 
 private:
-    void apply(std::string emoji, std::string text, int64_t expiry);
+    void apply(std::string emoji, std::string text, int64_t expiry, bool pause);
+    void applySuggestion(const std::string &emoji, const std::string &text, int64_t durationSecs);
+    void updateInputChrome();
+    void updateCustomVisibility();
+    void setCustomFromEpoch(int64_t secs);
 
-    screens::Context &_ctx;
-    ui::View         *_inputBox   = nullptr;
-    ui::Clickable    *_emojiBtn   = nullptr;
-    ui::Label        *_emojiGlyph = nullptr;
-    ui::IconView     *_smiley     = nullptr;
-    ui::TextEdit     *_text       = nullptr;
-    ui::Dropdown     *_clearAfter = nullptr;
-    std::string       _emoji;
+    screens::Context      &_ctx;
+    Avatars               *_avatars = nullptr;
+    Settings              *_settings = nullptr;
+    std::function<void()>  _onSettingsChanged;
+    std::vector<model::Backend::StatusPreset> _suggestions;
+    ui::View              *_inputBox      = nullptr;
+    ui::Clickable         *_emojiBtn      = nullptr;
+    ui::Label             *_emojiGlyph    = nullptr;
+    ui::Image             *_emojiImg      = nullptr;
+    ui::IconView          *_smiley        = nullptr;
+    ui::TextEdit          *_text          = nullptr;
+    ui::Label             *_charLeft      = nullptr;
+    ui::Clickable         *_clearInputBtn = nullptr;
+    ui::Dropdown          *_clearAfter    = nullptr;
+    ui::Label             *_currentExpiry = nullptr;
+    ui::View              *_customRow     = nullptr;
+    ui::DateTimeField     *_customDate    = nullptr;
+    ui::DateTimeField     *_customTime    = nullptr;
+    ui::Label             *_error         = nullptr;
+    ui::CheckBox          *_pauseDnd      = nullptr;
+    std::string            _emoji;
 };
 
 // "Profile" (from "Manage profile"): the avatar (a

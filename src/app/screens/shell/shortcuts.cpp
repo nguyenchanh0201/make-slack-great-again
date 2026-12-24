@@ -14,6 +14,7 @@ constexpr Keys kNone{};
 // (inHelp rows, top to bottom); the rest sit next to the group they belong to.
 const Def kDefs[] = {
     {Id::OpenSettings, Scope::Window, true, N_("Open settings"), {{K::Comma, Ctrl}, kNone}},
+    {Id::SetStatus, Scope::Window, true, N_("Set a status"), {{K::Y, Ctrl | Shift}, kNone}},
     {Id::QuickSwitch, Scope::Window, true, N_("Jump to a conversation"), {{K::K, Ctrl}, kNone}},
     // Find: Ctrl+F on every platform.
     {Id::SearchMessages, Scope::Window, true, N_("Search"), {{K::F, Ctrl}, kNone}},

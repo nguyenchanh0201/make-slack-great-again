@@ -6,6 +6,7 @@
 #include "app/mrkdwn/mrkdwn.h"
 #include "base/i18n.h"
 #include "base/str.h"
+#include "base/time.h"
 
 #include <algorithm>
 #include <cmath>
@@ -27,17 +28,6 @@ using json::StrField;
 
 std::string trimmed(const Value &v) {
     return std::string(str::trim(v.str()));
-}
-
-// ":palm_tree:" → "palm_tree"; ":baby::skin-tone-3:" → "baby".
-std::string statusEmoji(std::string_view e) {
-    if (!e.empty() && e.front() == ':')
-        e.remove_prefix(1);
-    if (!e.empty() && e.back() == ':')
-        e.remove_suffix(1);
-    if (const size_t sep = e.find("::"); sep != std::string_view::npos)
-        e = e.substr(0, sep);
-    return std::string(e);
 }
 
 // "latest" is an object on channels ({"ts": …}) and a bare ts on some IMs.
@@ -355,6 +345,17 @@ bool isSlackSystemUser(std::string_view id) {
     return id == "USLACKBOT" || id == "USLACK";
 }
 
+// ":palm_tree:" → "palm_tree"; ":baby::skin-tone-3:" → "baby".
+std::string statusEmoji(std::string_view e) {
+    if (!e.empty() && e.front() == ':')
+        e.remove_prefix(1);
+    if (!e.empty() && e.back() == ':')
+        e.remove_suffix(1);
+    if (const size_t sep = e.find("::"); sep != std::string_view::npos)
+        e = e.substr(0, sep);
+    return std::string(e);
+}
+
 model::User toUser(const json::Value &o) {
     const Value                        p      = o["profile"];
     static const StrField<model::User> kTop[] = {
@@ -374,7 +375,13 @@ model::User toUser(const json::Value &o) {
     u.realName    = trimmed(p["real_name"]);
     u.profileName = trimmed(p["display_name"]);
     u.resolveName(true);
-    u.statusEmoji = statusEmoji(p["status_emoji"].str());
+    u.statusEmoji      = statusEmoji(p["status_emoji"].str());
+    u.statusExpiration = p["status_expiration"].integer();
+    if (u.statusExpiration > 0 && u.statusExpiration <= base::nowSecs()) {
+        u.statusEmoji.clear();
+        u.statusText.clear();
+        u.statusExpiration = 0;
+    }
     u.hasTz       = o.has("tz_offset");
     u.tzOffset    = int32_t(o["tz_offset"].integer());
     // Slackbot and "Slack" (the billing/trial notifier) report is_bot=false
@@ -385,6 +392,71 @@ model::User toUser(const json::Value &o) {
     u.deleted     = o["deleted"].boolean();
     u.stranger    = o["is_stranger"].boolean();
     return u;
+}
+
+bool dndActive(const json::Value &d) {
+    const int64_t now = base::nowSecs();
+    if (d["snooze_enabled"].boolean() &&
+        (!d.has("snooze_endtime") || now < d["snooze_endtime"].integer()))
+        return true;
+    if (!d["dnd_enabled"].boolean() || !d.has("next_dnd_start_ts"))
+        return d["dnd_enabled"].boolean();
+    return d["next_dnd_start_ts"].integer() <= now && now < d["next_dnd_end_ts"].integer();
+}
+
+namespace {
+
+int64_t presetDurationSecs(std::string_view label) {
+    if (label.empty() || label == "Don't clear" || label == "dont_clear")
+        return 0;
+    if (label == "30 minutes" || label == "30_minutes" || label == "thirty_minutes")
+        return 30 * 60;
+    if (label == "1 hour" || label == "1_hour" || label == "one_hour")
+        return 60 * 60;
+    if (label == "4 hours" || label == "4_hours" || label == "four_hours")
+        return 4 * 60 * 60;
+    if (label == "Today" || label == "today" || label == "all_day")
+        return 24 * 60 * 60;
+    if (label == "This week" || label == "this_week")
+        return 7 * 24 * 60 * 60;
+    return 0;
+}
+
+} // namespace
+
+std::vector<model::Backend::StatusPreset> parseStatusPresets(const json::Value &prefs) {
+    std::vector<model::Backend::StatusPreset> out;
+    if (!prefs.isObject())
+        return out;
+    json::Document parsed;
+    Value          arr = prefs["custom_status_default_suggestions"];
+    if (!arr.exists() || arr.isNull())
+        arr = prefs["custom_status_presets"];
+    if (arr.isString()) {
+        if (!parsed.parse(arr.str(), nullptr))
+            return out;
+        arr = parsed.root();
+    }
+    if (!arr.isArray())
+        return out;
+    for (const Value item : arr) {
+        model::Backend::StatusPreset p;
+        if (item.isArray()) {
+            p.emoji        = statusEmoji(item[size_t(0)].str());
+            p.text         = trimmed(item[size_t(1)]);
+            // [emoji, text, canonical text, expiry], or without the canonical text.
+            const Value dur = item[size_t(item.size() > 3 ? 3 : 2)];
+            p.durationSecs  = dur.isNumber() ? dur.integer() : presetDurationSecs(dur.str());
+        } else if (item.isObject()) {
+            p.emoji = statusEmoji(item["emoji"].str(item["status_emoji"].str()));
+            p.text  = trimmed(item["text"].isString() ? item["text"] : item["status_text"]);
+            const Value dur = !item.has("duration") ? item["expiration"] : item["duration"];
+            p.durationSecs  = dur.isNumber() ? dur.integer() : presetDurationSecs(dur.str());
+        }
+        if (!p.emoji.empty() || !p.text.empty())
+            out.push_back(std::move(p));
+    }
+    return out;
 }
 
 int namesOverride(const json::Value &prefs) {

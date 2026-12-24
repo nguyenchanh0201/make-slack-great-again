@@ -134,6 +134,8 @@ public:
     void userTyping(model::ConvRef conv, model::Ts threadTs) override;
     void setPresence(bool away, Done done) override;
     void setStatus(std::string emoji, std::string text, int64_t expiry, Done done) override;
+    std::vector<StatusPreset> statusPresets() const override;
+    void                      setDnd(int minutes, Done done) override;
     void loadMyProfile(std::function<void(MyProfile)> done) override;
     void updateProfile(std::string name, std::string email, std::string phone, Done done) override;
     void setPhoto(std::string path, Done done) override;
@@ -181,7 +183,12 @@ public:
         model::ConvRef conv, model::Ts thread, const std::string &name, const std::string &args
     ) override;
     // /dnd: dnd.setSnooze for `minutes`, dnd.endSnooze for 0.
-    void setDndSnooze(int minutes, Done done);
+    void snooze(int minutes, Done done) override;
+    // My Do Not Disturb as an answer or event has it (mapjson::dndActive),
+    // with when it ends: tick() ends it on time.
+    void applySelfDnd(const json::Value &d);
+    int64_t  _selfDndUntil = 0; // epoch secs; 0: off, or no end known
+    uint64_t _selfDndStamp = 0; // the last request out then (as statusStamp)
     void
     pressButton(model::ConvRef conv, model::Ts ts, const std::string &buttonId, Done done) override;
     void loadSidebarTheme(std::function<void(SidebarTheme, std::string)> done) override;
@@ -314,6 +321,18 @@ public:
     // Re-poll my presence snapshot (users.getPresence: manual_away, online…);
     // `then` runs once it answered (not after ~SlackBackend).
     void               refreshSelfPresence(std::function<void()> then);
+    void               syncPresenceSubscription();
+    void               refreshStatuses();
+    void               refreshTeamDnd();
+    // The RTM link streams the presence of every DM partner.
+    bool               hasRtmPresence() const;
+    bool               pushConnected() const; // events arrive right now
+    // The events begin before the launch is done: it re-reads what it read
+    // without them. False once it is done.
+    bool               statusesWaitForLaunch();
+    // A user's status came by event, or was set here (answers to earlier
+    // requests keep off it).
+    void               noteStatus(const std::string &userId);
 
     plat::App                   &app() { return _app; }
     net::Client                 &client() { return _client; }

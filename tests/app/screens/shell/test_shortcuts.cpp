@@ -130,6 +130,7 @@ TEST("shortcuts: one row per action, the help panel's rows in order") {
         CHECK(def(Id(i)).id == Id(i));
     const char *help[] = {
         "Open settings",
+        "Set a status",
         "Jump to a conversation",
         "Search",
         "Send message",

@@ -86,6 +86,7 @@ public:
     SelfPresence selfPresence() const override { return {true, false, false, false}; }
     void         setPresence(bool away, Done done) override;
     void         setStatus(std::string emoji, std::string text, int64_t expiry, Done done) override;
+    void         setDnd(int minutes, Done done) override;
     void         loadMembers(model::ConvRef conv, MembersDone done) override;
     // My profile round-trips through the Store (the phone is kept here).
     void         loadMyProfile(std::function<void(MyProfile)> done) override;

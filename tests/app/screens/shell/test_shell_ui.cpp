@@ -147,6 +147,14 @@ struct Fake : fake::FakeBackend {
     std::vector<std::string> cancelled;
     std::string              cancelError;
 
+    void setDnd(int minutes, Done done) override {
+        ++dndCalls;
+        if (dndError.empty())
+            return fake::FakeBackend::setDnd(minutes, std::move(done));
+        done(false, dndError);
+    }
+    std::string dndError;      // setDnd fails with it
+    int         dndCalls = 0;
     std::string presenceError; // setPresence fails with it
     std::string statusError;   // setStatus too
 
@@ -760,6 +768,225 @@ TEST("status dialog: a suggestion fills it; Save sets the status, Clear status c
         "Could not set status: missing_scope \xE2\x80\x94 sign in to this workspace again to "
         "grant the new permission"
     );
+}
+
+TEST("status dialog: custom expiry, recent statuses, pause notifications, footer badge, and DM header") {
+    Harness h;
+    const auto &meRef = h.store.me;
+    REQUIRE(meRef != model::kNoUser);
+
+    // 1. Custom date/time expiry + recent statuses + pause notifications checkbox.
+    auto *d = shell::StatusDialog::show(
+        *h.win, h.ctx, &h.sh->avatars(), &h.settings
+    );
+    pump();
+    d->setEmoji("coffee");
+    d->text().setText("Deep work");
+    d->clearAfter().setSelected(6); // Custom
+    const auto future = base::localTime(base::nowSecs() + 7200);
+    d->customDate().setDate(future.year, future.month, future.day);
+    d->customTime().setTime(future.hour, future.minute);
+    d->pauseNotifications().setChecked(true);
+    d->save();
+    REQUIRE(until([&] { return h.store.user(meRef).statusEmoji == "coffee"; }));
+    CHECK_STR(h.store.user(meRef).statusText, "Deep work");
+    CHECK(h.store.user(meRef).statusExpiration > base::nowSecs());
+    CHECK(until([&] { return h.store.user(meRef).dnd; })); // once the status is set
+    REQUIRE(h.settings.recentStatuses.size() == 1);
+    CHECK_STR(h.settings.recentStatuses[0].emoji, "coffee");
+    CHECK_STR(h.settings.recentStatuses[0].text, "Deep work");
+
+    // 2. Footer self-status badge appears when active, disappears when cleared.
+    pump();
+    CHECK(h.sh->sidebar().footer().statusButton()->visible());
+
+    // 3. Reopening pre-selects custom expiry.
+    auto *d2 = shell::StatusDialog::show(*h.win, h.ctx, &h.sh->avatars(), &h.settings);
+    pump();
+    CHECK(d2->clearAfter().selected() == 6);
+    d2->clearStatus();
+    REQUIRE(until([&] { return h.store.user(meRef).statusEmoji.empty(); }));
+    pump();
+    CHECK_FALSE(h.sh->sidebar().footer().statusButton()->visible());
+
+    // 4. DM header shows peer's active status and hides it once expired.
+    const ConvRef jonasConv = h.conv("D0JONAS");
+    const UserRef jonas     = h.store.conversation(jonasConv).dmUser;
+    h.store.user(jonas).statusEmoji      = "calendar";
+    h.store.user(jonas).statusText       = "In a meeting";
+    h.store.user(jonas).statusExpiration = base::nowSecs() + 3600;
+    h.sh->open(jonasConv);
+    pump();
+    CHECK(h.sh->header().statusView()->visible());
+    CHECK_STR(h.sh->header().statusLabel()->text(), "In a meeting");
+
+    h.store.user(jonas).statusExpiration = base::nowSecs() - 10;
+    h.store.usersChanged(jonas);
+    pump();
+    CHECK_FALSE(h.sh->header().statusView()->visible());
+
+    // 5. Ctrl+Shift+Y shortcut opens StatusDialog.
+    auto           *hooks = app().platform().testHooks();
+    const plat::Key cmd   = plat::primaryMod() == plat::ModSuper ? plat::Key::SuperLeft
+                                                                 : plat::Key::ControlLeft;
+    hooks->injectKey(h.win->native(), cmd, true);
+    hooks->injectKey(h.win->native(), plat::Key::ShiftLeft, true);
+    hooks->injectKey(h.win->native(), plat::Key::Y, true);
+    hooks->injectKey(h.win->native(), plat::Key::Y, false);
+    hooks->injectKey(h.win->native(), plat::Key::ShiftLeft, false);
+    hooks->injectKey(h.win->native(), cmd, false);
+    pump();
+    CHECK(h.win->topPopup() != nullptr);
+}
+
+TEST("status dialog: a recent status keeps the choice made, not the seconds left") {
+    Harness h;
+    auto    save = [&](const char *text, int clearAfter) {
+        auto *d = shell::StatusDialog::show(*h.win, h.ctx, &h.sh->avatars(), &h.settings);
+        pump();
+        d->text().setText(text);
+        d->clearAfter().setSelected(clearAfter);
+        const auto t = base::localTime(base::nowSecs() + 7200);
+        d->customDate().setDate(t.year, t.month, t.day);
+        d->customTime().setTime(t.hour, t.minute);
+        d->save();
+        REQUIRE(until([&] { return h.store.user(h.store.me).statusText == text; }));
+    };
+    save("Today it is", 4);
+    CHECK(h.settings.recentStatuses[0].durationSecs == 24 * 60 * 60);
+    save("All week", 5);
+    CHECK(h.settings.recentStatuses[0].durationSecs == 7 * 24 * 60 * 60);
+    save("Until then", 6);
+    CHECK(h.settings.recentStatuses[0].durationSecs < 0); // a date: asked again
+    // The running status saved again (its end shows as a date) keeps its choice.
+    save("Today it is", 4);
+    auto *d = shell::StatusDialog::show(*h.win, h.ctx, &h.sh->avatars(), &h.settings);
+    pump();
+    d->save();
+    CHECK(h.settings.recentStatuses[0].durationSecs == 24 * 60 * 60);
+}
+
+TEST("status dialog: a custom time starts out in the future under a status without an end") {
+    Harness h;
+    h.store.user(h.store.me).statusText = "Around";
+    auto *d = shell::StatusDialog::show(*h.win, h.ctx);
+    pump();
+    d->clearAfter().setSelected(6);
+    CHECK(d->expiry(base::nowSecs()) > 0);
+}
+
+TEST("status dialog: the notification pause lasts as long as the status") {
+    Harness    h;
+    const auto dnd = [&] { return h.store.user(h.store.me).dnd; };
+    // Without an end there is nothing to pause until.
+    auto *d = shell::StatusDialog::show(*h.win, h.ctx);
+    pump();
+    CHECK_FALSE(d->pauseNotifications().enabled());
+    d->applyPreset(0); // In a meeting, 1 hour
+    CHECK(d->pauseNotifications().enabled());
+    d->pauseNotifications().setChecked(true);
+    d->save();
+    REQUIRE(until([&] { return dnd(); }));
+    // Cleared early: the pause goes with it.
+    d = shell::StatusDialog::show(*h.win, h.ctx);
+    pump();
+    CHECK(d->pauseNotifications().checked());
+    d->clearStatus();
+    CHECK(until([&] { return !dnd(); }));
+    // A pause made elsewhere is not the status's to end.
+    h.backend.setDnd(30, {});
+    REQUIRE(until([&] { return dnd(); }));
+    d = shell::StatusDialog::show(*h.win, h.ctx);
+    pump();
+    d->applyPreset(0);
+    d->save();
+    REQUIRE(until([&] { return !h.store.user(h.store.me).statusText.empty(); }));
+    shell::StatusDialog::show(*h.win, h.ctx)->clearStatus();
+    REQUIRE(until([&] { return h.store.user(h.store.me).statusText.empty(); }));
+    pump();
+    CHECK(dnd());
+}
+
+TEST("status dialog: a refused status pauses nothing; a pause that failed to end is ended later") {
+    Harness    h;
+    const auto me   = [&]() -> const model::User   &{ return h.store.user(h.store.me); };
+    const auto show = [&] {
+        auto *d    = shell::StatusDialog::show(*h.win, h.ctx);
+        d->onError = [](const std::string &) {};
+        pump();
+        return d;
+    };
+    const auto pausing = [&] {
+        auto *d = show();
+        d->applyPreset(0);
+        d->pauseNotifications().setChecked(true);
+        d->save();
+    };
+    h.backend.statusError = "profile_status_set_failed_not_valid_emoji";
+    pausing();
+    pump(40);
+    CHECK_FALSE(me().dnd);
+    CHECK(h.backend.dndCalls == 0);
+    h.backend.statusError.clear();
+    pausing();
+    REQUIRE(until([&] { return me().dnd; }));
+    // Offline: neither goes through.
+    h.backend.statusError = h.backend.dndError = "offline";
+    show()->clearStatus();
+    pump(40);
+    h.backend.statusError.clear();
+    show()->clearStatus(); // the status goes, the pause doesn't yet
+    REQUIRE(until([&] { return me().statusText.empty(); }));
+    pump(40);
+    CHECK(me().dnd);
+    h.backend.dndError.clear();
+    show()->clearStatus();
+    CHECK(until([&] { return !me().dnd; }));
+}
+
+TEST("status dialog: closes when the workspace changes under it") {
+    Harness h;
+    h.sidebar().footer().onManageStatus();
+    pump();
+    REQUIRE(h.win->topPopup() != nullptr);
+    h.sh->leaveWorkspace();
+    pump(40);
+    CHECK(h.win->topPopup() == nullptr);
+}
+
+TEST("status dialog: the shortcut opens one, and none over another dialog") {
+    Harness         h;
+    auto           *hooks = app().platform().testHooks();
+    const plat::Key cmd   = plat::primaryMod() == plat::ModSuper ? plat::Key::SuperLeft
+                                                                 : plat::Key::ControlLeft;
+    const auto press = [&] {
+        hooks->injectKey(h.win->native(), cmd, true);
+        hooks->injectKey(h.win->native(), plat::Key::ShiftLeft, true);
+        hooks->injectKey(h.win->native(), plat::Key::Y, true);
+        hooks->injectKey(h.win->native(), plat::Key::Y, false);
+        hooks->injectKey(h.win->native(), plat::Key::ShiftLeft, false);
+        hooks->injectKey(h.win->native(), cmd, false);
+        pump();
+    };
+    press();
+    ui::Popup *first = h.win->topPopup();
+    REQUIRE(first != nullptr);
+    press();
+    CHECK(h.win->topPopup() == first);
+}
+
+TEST("header: a long status gives way to the person's name") {
+    Harness       h;
+    const ConvRef dm    = h.conv("D0JONAS");
+    const UserRef jonas = h.store.conversation(dm).dmUser;
+    h.sh->open(dm);
+    pump();
+    const float name                 = h.sh->header().title()->windowRect().w;
+    h.store.user(jonas).statusText = std::string(100, 'W');
+    h.store.usersChanged(jonas);
+    pump();
+    REQUIRE(h.sh->header().statusView()->visible());
+    CHECK(h.sh->header().title()->windowRect().w >= name - 1);
 }
 
 TEST("profile dialog: shows my profile and saves only a change") {

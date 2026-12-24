@@ -80,6 +80,12 @@ struct Settings {
     std::vector<std::string> emojiRecent;       // picked emoji names, newest first
     int                      emojiSkinTone = 0; // 0 default, 2-6
     std::string              lastAttachDir;     // the attach chooser's last folder
+    struct RecentStatus {
+        std::string emoji, text;
+        int64_t     durationSecs = 0;
+    };
+    std::vector<RecentStatus> recentStatuses; // newest first, capped at 5
+    void recordRecentStatus(const std::string &emoji, const std::string &text, int64_t durationSecs);
 
     // ── Notifications ───────────────────────────────────────────────────────
     bool        notifications = true;

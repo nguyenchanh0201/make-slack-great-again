@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -83,8 +84,9 @@ struct SlackBackend::Live {
     int64_t                     lastReload = -1, lastResync = -1, lastReestablish = -1;
     int64_t                     lastBackfill   = -1;
     int64_t                     lastFullResync = -1;
+    int64_t                     lastStatusResync = -1;
     int64_t                     lastContention = -1;
-    plat::TimerId               groupsTimer    = 0;
+    plat::TimerId               groupsTimer = 0, statusTimer = 0;
     struct Pending {
         model::Message m;
         bool           parentIsMe;
@@ -105,7 +107,9 @@ struct SlackBackend::Live {
         std::function<void(model::Conversation info, const std::string &err)> then
     );
     void onReconnected();
+    void onFirstHello();
     void onContended();
+    void resyncStatuses();
 
     // ── resyncUnreads ───────────────────────────────────────────────────────
     struct Patch {
@@ -121,6 +125,7 @@ struct SlackBackend::Live {
 
     // ── The presence link ───────────────────────────────────────────────────
     std::unique_ptr<RtmPresence> rtm;
+    bool                         presenceCapped = false; // more DM partners than it takes
     plat::TimerId                selfTimer = 0;
 
     // ── Token refresh ───────────────────────────────────────────────────────
@@ -170,8 +175,11 @@ SlackBackend::Live::Live(SlackBackend &b) : b(b), s(b.store()) {
         // The first hello is the start (connect() loads everything); a later
         // one follows a gap Slack won't replay.
         rtm->onHello = [this](bool gap) {
+            this->b.syncPresenceSubscription();
             if (gap)
                 onReconnected();
+            else
+                onFirstHello();
         };
         later(0, [this] { rtm->start(); }); // once the backend is fully built
     }
@@ -191,7 +199,7 @@ SlackBackend::Live::~Live() {
     if (socket && sink)
         socket->removeSink(sink);
     timers.cancelAll(); // before the rest goes: they capture this
-    for (plat::TimerId id : {groupsTimer, patchTimer, selfTimer, refreshTimer})
+    for (plat::TimerId id : {groupsTimer, statusTimer, patchTimer, selfTimer, refreshTimer})
         if (id)
             b._app.cancelTimer(id);
     if (refreshReq)
@@ -228,6 +236,7 @@ void SlackBackend::Live::attach(std::shared_ptr<SocketMode> sock) {
     socket = std::move(sock);
     SocketMode::Sink k;
     k.event       = [this](const json::Value &payload) { onPayload(payload); };
+    k.connected   = [this] { onFirstHello(); };
     k.reconnected = [this] { onReconnected(); };
     k.contended   = [this](int) { onContended(); };
     sink          = socket->addSink(std::move(k));
@@ -298,10 +307,17 @@ void SlackBackend::Live::apply(const json::Value &ev, bool ours) {
         );
         return;
     }
+    if (type == "dnd_updated") { // mine, snooze and all
+        b.applySelfDnd(ev["dnd_status"]);
+        return;
+    }
     if (type == "presence_change" || type == "dnd_updated_user") {
+        // Everyone's event names my schedule, never my snooze.
+        if (type == "dnd_updated_user" && s.me != kNoUser && ev["user"].str() == s.user(s.me).id)
+            return;
         const bool presence = type == "presence_change";
         const bool on =
-            presence ? ev["presence"].str() == "active" : ev["dnd_status"]["dnd_enabled"].boolean();
+            presence ? ev["presence"].str() == "active" : mapjson::dndActive(ev["dnd_status"]);
         int     changed = 0;
         UserRef last    = kNoUser;
         auto    patch   = [&](std::string_view id) {
@@ -349,9 +365,27 @@ void SlackBackend::Live::apply(const json::Value &ev, bool ours) {
             fetchJoined(std::string(id));
         return;
     }
+    if (type == "user_profile_changed" || type == "user_status_changed") {
+        // A cut-down user object (no time zone, flags or e-mail; the first
+        // without the status): only a status it carries counts, user_change
+        // brings the rest.
+        const model::User u = mapjson::toUser(ev["user"]);
+        const UserRef     r = s.findUser(u.id);
+        if (u.id.empty() || r == kNoUser || !ev["user"]["profile"].has("status_text"))
+            return;
+        model::User &known     = s.user(r);
+        known.statusEmoji      = u.statusEmoji;
+        known.statusText       = u.statusText;
+        known.statusExpiration = u.statusExpiration;
+        b.noteStatus(u.id);
+        s.usersChanged(r);
+        return;
+    }
     if (type == "user_change") {
         // The full user object (users.list's shape); presence and DND are
         // not in it and stay as they are.
+        if (!ev["user"].isObject())
+            return;
         model::User u = mapjson::toUser(ev["user"]);
         if (u.id.empty())
             return;
@@ -362,6 +396,7 @@ void SlackBackend::Live::apply(const json::Value &ev, bool ours) {
             u.active = s.user(r).active;
             u.dnd    = s.user(r).dnd;
         }
+        b.noteStatus(u.id);
         s.usersChanged(s.addUser(std::move(u)));
         return;
     }
@@ -576,6 +611,32 @@ void SlackBackend::Live::onReconnected() {
     if (due(lastBackfill, kBackfillGapMs))
         b.backfillOpen();
     resyncUnreads();
+    resyncStatuses();
+}
+
+// What the launch read before the events began may have changed unheard.
+void SlackBackend::Live::onFirstHello() {
+    if (!b._authLost && !b.statusesWaitForLaunch())
+        resyncStatuses();
+}
+
+// Inside the gap it waits for the gap's end: this reconnect's missed statuses
+// have no other source.
+void SlackBackend::Live::resyncStatuses() {
+    if (statusTimer)
+        return;
+    const int64_t wait = lastStatusResync < 0 ? 0 : lastStatusResync + kReconnectReloadGapMs - now();
+    if (wait > 0) {
+        statusTimer = b._app.addTimer(int(wait / speed) + 1, false, [this] {
+            statusTimer = 0;
+            if (!b._authLost)
+                resyncStatuses();
+        });
+        return;
+    }
+    lastStatusResync = now();
+    b.refreshStatuses();
+    b.refreshTeamDnd();
 }
 
 void SlackBackend::Live::onContended() {
@@ -667,6 +728,41 @@ bool SlackBackend::holdsPresenceLink() const {
 
 RtmPresence *SlackBackend::presenceLinkForTest() const {
     return _live->rtm.get();
+}
+
+bool SlackBackend::hasRtmPresence() const {
+    return _live->rtm && _live->rtm->live() && !_live->presenceCapped;
+}
+
+bool SlackBackend::pushConnected() const {
+    return (_live->socket && _live->socket->connected()) || (_live->rtm && _live->rtm->live());
+}
+
+void SlackBackend::syncPresenceSubscription() {
+    if (!_live->rtm)
+        return;
+    std::vector<std::pair<Ts, std::string>> dms;
+    for (ConvRef r = 0; r < _store.conversationCount(); ++r) {
+        const model::Conversation &c = _store.conversation(r);
+        if (c.kind == model::ConvKind::Dm && c.dmUser != kNoUser && c.dmUser != _store.me) {
+            const model::User &u = _store.user(c.dmUser);
+            if (!u.id.empty() && !u.bot && !mapjson::isSlackSystemUser(u.id))
+                dms.emplace_back(c.latest, u.id);
+        }
+    }
+    // Me and the most recent; the rotating poll covers the rest.
+    constexpr size_t kMax  = RtmPresence::kMaxSubscribed - 1;
+    _live->presenceCapped = dms.size() > kMax;
+    if (_live->presenceCapped) {
+        std::sort(dms.begin(), dms.end(), std::greater<>());
+        dms.resize(kMax);
+    }
+    std::vector<std::string> ids;
+    if (_store.me != kNoUser && !_store.user(_store.me).id.empty())
+        ids.push_back(_store.user(_store.me).id);
+    for (auto &[ts, id] : dms)
+        ids.push_back(std::move(id));
+    _live->rtm->subscribePresence(std::move(ids));
 }
 
 void SlackBackend::noteUserActivity() {

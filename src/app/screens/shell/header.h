@@ -36,6 +36,8 @@ public:
     model::ConvRef conv() const { return _conv; }
 
     ui::Label     *title() const { return _title; }
+    ui::View      *statusView() const { return _statusRow; }
+    ui::Label     *statusLabel() const { return _statusText; }
     ui::Clickable *avatar() const;
     ui::Clickable *members() const { return _members; }
     ui::Label     *memberCount() const { return _count; }
@@ -54,8 +56,11 @@ public:
 private:
     screens::Context               &_ctx;
     Avatars                        &_avatars;
-    HeaderAvatar                   *_avatar = nullptr;
-    ui::Label                      *_title = nullptr, *_count = nullptr;
+    HeaderAvatar                   *_avatar     = nullptr;
+    ui::Label                      *_title      = nullptr, *_count = nullptr;
+    ui::Clickable                  *_statusRow  = nullptr;
+    ui::Label                      *_statusGlyph = nullptr, *_statusText = nullptr;
+    ui::Image                      *_statusImg  = nullptr;
     ui::Clickable                  *_members = nullptr, *_huddle = nullptr, *_search = nullptr;
     StarButton                     *_star = nullptr;
     model::ConvRef                  _conv = model::kNoConv;
