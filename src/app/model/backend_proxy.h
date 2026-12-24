@@ -38,7 +38,7 @@ public:
     void loadChannelDirectory() override;
     void setPinned(ConvRef c, Ts ts, bool on) override;
     void setSaved(ConvRef c, Ts ts, bool on) override;
-    void deleteFile(ConvRef c, Ts ts, const std::string &fileId) override;
+    void deleteFile(ConvRef c, Ts ts, std::string fileId) override;
     void deleteAttachment(ConvRef c, Ts ts, int attachmentId, Done d) override;
     void cancelDownload(const std::string &toPath) override { _t->cancelDownload(toPath); }
     void downloadFile(

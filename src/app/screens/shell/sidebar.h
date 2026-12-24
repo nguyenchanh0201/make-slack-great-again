@@ -44,21 +44,28 @@ namespace shell {
 // conversation idle for longer neither badges nor counts.
 inline constexpr int64_t kMaxNotifyAgeSecs = 30 * 86400; // 30 days
 
+// Conversation id → epoch secs (visit, close, and reopen stamps).
+using VisitStamps = std::unordered_map<std::string, int64_t>;
+
 // A workspace's share of the tray dot, the launcher badge and its rail
 // tile's dot: `important` = unread direct
 // messages + mentions (an agent workspace: only what needs you, its
 // answers), `unread` = other unread activity in channels on "All new posts"
-// (`fallback`: the global level). Muted, "Nothing", left and closed
-// conversations, and ones idle past the notification window, count for
-// neither.
+// (`fallback`: the global level). Muted, "Nothing", left, locally closed
+// (`closed`), and deactivated (`deadDm`) conversations, and ones idle past
+// the notification window, count for neither.
 struct Attention {
     int  important = 0;
     bool unread    = false;
     int  dot() const { return important > 0 ? 2 : unread ? 1 : 0; } // 0, 1 blue, 2 red
     bool operator==(const Attention &) const = default;
 };
-Attention
-workspaceAttention(const model::Store &store, model::NotifyLevel fallback, int64_t nowSecs);
+Attention workspaceAttention(
+    const model::Store &store,
+    model::NotifyLevel  fallback,
+    int64_t             nowSecs,
+    const VisitStamps  *closed = nullptr
+);
 
 // The liveness filter, shared by the sidebar and the
 // quick switcher: a DM outlives its peer (the service never prunes it), so
@@ -103,7 +110,7 @@ public:
     // Visit stamps: when each conversation was last opened here (or
     // seen unread), which keeps it listed for the relevant days. The shell
     // persists it (Settings::visitedAt) whenever onVisitedChanged fires.
-    using VisitStamps = std::unordered_map<std::string, int64_t>; // conv id → epoch secs
+    using VisitStamps = shell::VisitStamps;
 
     void                  setVisited(VisitStamps stamps);
     const VisitStamps    &visited() const { return _visited; }
@@ -119,6 +126,7 @@ public:
     void                  setReopened(VisitStamps stamps);
     const VisitStamps    &reopened() const { return _reopened; }
     std::function<void()> onVisitedChanged;
+    std::function<void()> onClosedChanged;
     // Each section's sort by its key (sectionKey; defaults left out). The
     // shell keeps them per workspace and sets them on a switch;
     // onSortsChanged fires when the section menu changed one.

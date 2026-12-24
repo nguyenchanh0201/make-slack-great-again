@@ -251,24 +251,28 @@ struct SlackBackend::Write {
     // Only for writes that are safe to repeat (reactions, pins, stars, mark,
     // leave, files.delete — "already so" is fine): they ride the read path,
     // so a lost connection, a gateway page or a 429 is retried with backoff
-    // instead of landing only locally.
+    // instead of landing only locally. `failed` ("… %1", N_) also says in the
+    // banner why it didn't work, and then every failure is undone.
     void write(
         std::string_view      method,
         std::string           form,
         std::function<void()> undo,
-        const char           *fine = nullptr
+        const char           *fine   = nullptr,
+        const char           *failed = nullptr
     ) {
         b.writeCall(
             std::string(method),
             std::move(form),
-            [m    = std::string(method),
-             undo = std::move(undo),
-             fine](const json::Document &, const std::string &err) {
+            [this, m = std::string(method), undo = std::move(undo), fine, failed](
+                const json::Document &, const std::string &err
+            ) {
                 if (err.empty() || err == "cancelled" || (fine && err == fine))
                     return;
                 LOG_WARN("slack", "%s: %s", m.c_str(), err.c_str());
-                if (!transient(err) && undo)
+                if ((failed || !transient(err)) && undo)
                     undo();
+                if (failed && b.onError)
+                    b.onError(withReauthHint(i18n::arg(i18n::tr(failed), err), err));
             }
         );
     }
@@ -1210,9 +1214,10 @@ void SlackBackend::cancelDownload(const std::string &toPath) {
         done(false, "cancelled");
 }
 
-void SlackBackend::deleteFile(ConvRef conv, Ts ts, const std::string &fileId) {
+void SlackBackend::deleteFile(ConvRef conv, Ts ts, std::string fileId) {
     auto   removed = std::make_shared<model::File>();
     size_t at      = SIZE_MAX;
+    bool   earlier = false; // another file was deleted before
     _store.updateMessage(conv, ts, [&](model::Message &m) {
         if (!m.extra)
             return;
@@ -1221,19 +1226,25 @@ void SlackBackend::deleteFile(ConvRef conv, Ts ts, const std::string &fileId) {
             if (fs[i].id == fileId) {
                 *removed = std::move(fs[i]);
                 fs.erase(fs.begin() + long(i));
-                at = i;
+                at      = i;
+                earlier = std::exchange(m.extra->filesDeleted, true);
                 break;
             }
     });
     if (at == SIZE_MAX)
         return;
     _write->write(
-        "files.delete", net::formEncode({{"file", fileId}}), [this, conv, ts, removed, at] {
+        "files.delete",
+        net::formEncode({{"file", fileId}}),
+        [this, conv, ts, removed, at, earlier] {
             _store.updateMessage(conv, ts, [&](model::Message &m) {
                 auto &fs = m.extras().files;
                 fs.insert(fs.begin() + long(std::min(at, fs.size())), *removed);
+                m.extra->filesDeleted = earlier;
             });
-        }
+        },
+        "file_deleted",
+        N_("Couldn't delete the file: %1")
     );
 }
 

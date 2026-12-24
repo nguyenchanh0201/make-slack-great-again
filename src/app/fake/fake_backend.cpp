@@ -456,10 +456,11 @@ void FakeBackend::setReminder(ConvRef conv, Ts ts, int64_t due) {
     _store.setSavedItem(conv, ts, due > 0, due);
 }
 
-void FakeBackend::deleteFile(ConvRef conv, Ts ts, const std::string &fileId) {
+void FakeBackend::deleteFile(ConvRef conv, Ts ts, std::string fileId) {
     _store.updateMessage(conv, ts, [&fileId](model::Message &m) {
-        if (m.extra)
-            std::erase_if(m.extra->files, [&](const model::File &f) { return f.id == fileId; });
+        if (m.extra &&
+            std::erase_if(m.extra->files, [&](const model::File &f) { return f.id == fileId; }))
+            m.extra->filesDeleted = true;
     });
 }
 

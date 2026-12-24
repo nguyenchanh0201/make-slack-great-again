@@ -750,6 +750,19 @@ File toFile(const Value &o) {
     return f;
 }
 
+// The files still there; true when some were deleted (Slack leaves a stub with
+// just an id and this mode in their place).
+bool toFiles(const Value &files, std::vector<File> &out) {
+    bool deleted = false;
+    for (const Value f : files) {
+        if (f["mode"].str() == "tombstone")
+            deleted = true;
+        else
+            out.push_back(toFile(f));
+    }
+    return deleted;
+}
+
 std::string hexColor(std::string_view c) {
     if (c.empty() || c.front() == '#')
         return std::string(c);
@@ -795,8 +808,7 @@ model::Attachment toAttachment(const Value &o) {
         a.channel    = owned(o["channel_id"]);
         a.ts         = attachmentTs(o["ts"]);
         a.app        = !o["author_subname"].str().empty();
-        for (const Value f : o["files"])
-            a.files.push_back(toFile(f));
+        toFiles(o["files"], a.files);
     }
     a.blocks      = toBlocks(o["blocks"]);
     // Generated previews: app cards, shared-message links, URL unfurls. Bot
@@ -906,8 +918,7 @@ model::Message toMessage(const json::Value &in, model::Store &store) {
             if (x.botAvatar.empty())
                 x.botAvatar = owned(o["icon_url"]);
         }
-        for (const Value f : o["files"])
-            x.files.push_back(toFile(f));
+        x.filesDeleted = toFiles(o["files"], x.files);
         for (const Value a : o["attachments"])
             x.attachments.push_back(toAttachment(a));
         // Headers, dividers, images and tables are drawn as blocks (images

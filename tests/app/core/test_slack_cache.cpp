@@ -51,7 +51,8 @@ const char *kWorkspace = R"({
      {"type": "message", "ts": "1700000002.000000", "user": "UME", "text": "second"},
      {"type": "message", "ts": "1700000001.000000", "user": "UMIRA", "text": "first",
       "files": [{"id": "F1", "name": "cat.png", "mimetype": "image/png",
-                 "url_private": "https://files/cat.png", "original_w": 16, "original_h": 9}]}]}
+                 "url_private": "https://files/cat.png", "original_w": 16, "original_h": 9},
+                {"id": "F2", "mode": "tombstone"}]}]}
 })";
 
 int count(std::string_view method) {
@@ -195,6 +196,7 @@ TEST("slack cache: a cold start writes it, a warm start shows it before the netw
     CHECK_STR(general.messages[0].text, "first");
     REQUIRE(general.messages[0].files().size() == 1);
     CHECK_STR(general.messages[0].files()[0].path, "https://files/cat.png");
+    CHECK(general.messages[0].extra->filesDeleted);
     REQUIRE(general.messages[2].reactions.size() == 1);
     CHECK(general.messages[2].reactions[0].users[0] == e.store.me);
     CHECK(general.messages[1].user == e.store.me);

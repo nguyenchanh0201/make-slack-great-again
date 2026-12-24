@@ -74,7 +74,8 @@ public:
     virtual void setPinned(ConvRef conv, Ts ts, bool pinned);
     virtual void setSaved(ConvRef conv, Ts ts, bool saved);
     // Deletes a file from a message (own or as an admin).
-    virtual void deleteFile(ConvRef conv, Ts ts, const std::string &fileId);
+    // By value: callers pass the id inside the message this changes.
+    virtual void deleteFile(ConvRef conv, Ts ts, std::string fileId);
     // "Remove preview" on an own message (Capabilities::removePreview):
     // strips attachment `attachmentId` (Slack's positional id, 1-based) for
     // everyone; on success the Store's message loses it. Default: fails.
